@@ -385,17 +385,29 @@ PROFILE_PROMPT = {"nick": "Please send your nickname (max 20 chars).",
 def cmd_premium(uid):
     txt, kb = premium_text_kb(uid); send(uid, txt, kb)
 
+def make_upi_qr(path):
+    """Generate a scannable UPI QR from the configured upi_id."""
+    import qrcode
+    upi = f"upi://pay?pa={CFG['upi_id']}&pn=Find%20Someone%20Special&cu=INR"
+    qrcode.make(upi).save(path)
+    return path
+
 def send_qr(uid):
     qr = CFG.get("upi_qr")
-    send(uid, f"💳 <b>Pay ₹{CFG['premium_price']}</b>\n"
+    if not (qr and os.path.exists(qr)):           # cloud has no image file -> build one
+        qr = None
+        if CFG.get("upi_id"):
+            try: qr = make_upi_qr(os.path.expanduser("~/.config/tg-roulette/upi_qr.png"))
+            except Exception: qr = None
+    send(uid, f"💳 <b>Premium — ₹{CFG['premium_price']}</b>\n"
               f"━━━━━━━━━━━━━━━\n"
-              f"UPI ID: <code>{CFG.get('upi_id','')}</code>\n\nScan or tap the ID to copy.")
+              f"UPI ID: <code>{CFG.get('upi_id','')}</code>\n"
+              f"<i>Scan the QR below, or tap the ID to copy.</i>")
     if qr and os.path.exists(qr):
-        api("sendPhoto", chat_id=uid, photo=open(qr, "rb"), caption=f"💳 Scan to pay ₹{CFG['premium_price']}")
-    elif qr:
-        api("sendPhoto", chat_id=uid, photo=qr, caption=f"₹{CFG['premium_price']}")
+        api("sendPhoto", chat_id=uid, photo=open(qr, "rb"),
+            caption=f"📲 Scan to pay ₹{CFG['premium_price']} to {CFG.get('upi_id','')}")
     else:
-        send(uid, "<i>(owner: set upi_qr / upi_id in config)</i>")
+        send(uid, "<i>(QR unavailable — pay to the UPI ID above.)</i>")
     send(uid, "After paying, tap 👇", cb_kb([[{"text": "✅ I've paid", "callback_data": "prem:paid"}]]))
 
 def cmd_invite(uid):
@@ -448,6 +460,55 @@ def cmd_stats(uid, mid=None):
            f"<i>{time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}</i>")
     kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": "stats:refresh"}]])
     edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
+
+# ---- audit & bulk-revoke unpaid premium ----
+def free_premium_users():
+    now = int(time.time())
+    return db.execute(
+        """SELECT * FROM users u
+           WHERE u.premium_until > ?
+             AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.user_id=u.id AND p.status='approved')
+           ORDER BY u.premium_until DESC""", (now,)).fetchall()
+
+def cmd_freeloaders(uid, mid=None):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    rows = free_premium_users()
+    if not rows:
+        t = "✅ <b>All clean!</b>\nNo unpaid Premium accounts found."
+        edit(uid, mid, t, back_kb()) if mid else send(uid, t); return
+    lines = [f"🚨 <b>Unpaid Premium accounts:</b> {len(rows)}\n"]
+    for r in rows[:30]:
+        exp = time.strftime("%Y-%m-%d", time.localtime(r["premium_until"]))
+        lines.append(f"• <code>{r['id']}</code>  {html.escape(r['nickname'] or 'Stranger')} — until {exp}")
+    if len(rows) > 30:
+        lines.append(f"…and <b>{len(rows)-30}</b> more")
+    lines.append("\n⚠️ These have Premium but no approved payment.")
+    lines.append("<i>(Anyone you granted manually by hand also shows here — check before nuking.)</i>")
+    kb = cb_kb([[{"text": f"🚫 Revoke all {len(rows)} & notify", "callback_data": "revokefree:yes"}],
+                [{"text": "⬅️ Cancel", "callback_data": "menu:home"}]])
+    txt = "\n".join(lines)
+    edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
+
+NOTICE = ("ℹ️ <b>Heads up</b>\n\n"
+          "Premium on your account was switched on by a technical glitch — not by a purchase — "
+          "and it has now been corrected. You were <b>not charged</b>, so nothing is owed; "
+          "Premium is simply off.\n\n"
+          "You can subscribe anytime with /premium. Thanks for understanding! 💛")
+
+def do_revoke_free(uid, mid=None):
+    if uid != ADMIN: return
+    rows = free_premium_users()
+    n = 0
+    for r in rows:
+        db.execute("UPDATE users SET premium_until=0 WHERE id=?", (r["id"],)); n += 1
+    db.commit()
+    for r in rows:
+        send(r["id"], NOTICE)
+        time.sleep(0.05)
+    t = (f"✅ <b>Done.</b>\nRevoked Premium from <b>{n}</b> account(s) "
+         f"and sent them the notice.")
+    edit(uid, mid, t, back_kb()) if mid else send(uid, t)
 
 def cmd_del(uid, reply_to=None):
     if not reply_to:
@@ -547,6 +608,8 @@ def handle(msg):
             send(uid, f"🆔 Your id: <code>{uid}</code>\nAdmin: {'✅ yes' if uid == ADMIN else 'no'}"); return
         if cmd in ("stats", "admin", "dashboard"):
             cmd_stats(uid); return
+        if cmd in ("freeloaders", "audit", "unpaid"):
+            cmd_freeloaders(uid); return
 
         # ---- everyone ----
         simple = {
@@ -597,6 +660,8 @@ def handle_cb(cb):
 
     # ---- menu navigation ----
     if data == "stats:refresh": cmd_stats(uid, mid); return
+    if data == "revokefree:yes":
+        do_revoke_free(uid, mid); return
     if data == "menu:home": show_home(uid, mid); return
     if data == "menu:rules": edit(uid, mid, RULES, back_kb()); return
     if data == "menu:how": edit(uid, mid, HOW, back_kb()); return

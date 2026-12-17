@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: deps
-        run: pip install requests
+        run: pip install requests "qrcode[pil]"
       - name: restore state + write config
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
