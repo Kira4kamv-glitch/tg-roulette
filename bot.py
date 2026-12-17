@@ -123,6 +123,11 @@ def ensure_user(tg):
     if not u(uid):
         db.execute("INSERT INTO users(id,created) VALUES(?,?)", (uid, int(time.time()))); db.commit()
         refill(uid)
+        if ADMIN and uid != ADMIN:
+            total = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+            nm = tg.get("first_name") or tg.get("username") or "someone"
+            send(ADMIN, f"🆕 <b>New user joined!</b>\n👤 {html.escape(str(nm))}\n"
+                        f"🆔 <code>{uid}</code>\n👥 Total members: <b>{total}</b>")
     return u(uid)
 
 def touch(uid):
@@ -566,6 +571,20 @@ def cmd_pending(uid, mid=None):
     txt = "\n".join(lines)
     edit(uid, mid, txt, cb_kb(kb)) if mid else send(uid, txt, cb_kb(kb))
 
+# ---- pause / resume switch ----
+def bot_enabled():
+    return get_meta("bot_enabled", "1") == "1"
+
+def cmd_toggle(uid, force=None):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    new = (not bot_enabled()) if force is None else force
+    set_meta("bot_enabled", "1" if new else "0")
+    if new:
+        send(uid, "✅ <b>Bot ENABLED</b> — live for everyone again. 🚀\n\nSend /toggle to pause.")
+    else:
+        send(uid, "🛠 <b>Bot PAUSED.</b>\nUsers now get a maintenance notice. You can still use all commands.\n\nSend /toggle to resume.")
+
 def cmd_del(uid, reply_to=None):
     if not reply_to:
         send(uid, "↩️ Reply to one of your messages with /del to delete it for both sides."); return
@@ -620,6 +639,9 @@ def relay(uid, msg):
 def handle(msg):
     uid = msg["from"]["id"]; text = (msg.get("text") or "").strip()
     ensure_user(msg["from"]); touch(uid)
+    if not bot_enabled() and uid != ADMIN:      # maintenance gate (admin bypasses)
+        send(uid, "🛠 <b>Quick maintenance.</b>\nWe'll be back in a few minutes — please try again shortly. 🥀")
+        return
 
     # ---- reply-keyboard buttons ----
     if text == BTN_GIRL: find_with(uid, "f"); return
@@ -668,6 +690,9 @@ def handle(msg):
             cmd_freeloaders(uid); return
         if cmd in ("pending", "payments"):
             cmd_pending(uid); return
+        if cmd in ("toggle", "pause", "resume"):
+            cmd_toggle(uid, force=(False if cmd == "pause" else True if cmd == "resume" else None))
+            return
 
         # ---- everyone ----
         simple = {
