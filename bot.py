@@ -225,11 +225,12 @@ def pair(a, b):
         if g == "f":   db.execute("UPDATE users SET n_girls=n_girls+1, since_girl=0 WHERE id=?", (x,))
         elif g == "m": db.execute("UPDATE users SET n_boys=n_boys+1, since_girl=since_girl+1 WHERE id=?", (x,))
     db.commit()
-    msg = ("🎉 <b>You're connected!</b>\n\n"
-           "You're now chatting with a stranger. Say hi 👋\n"
-           "🛡 Identity stays private unless you tap /link.\n\n"
-           "➡️ <b>Next</b> — new partner · 🛑 <b>Stop</b> — end · 🗑 /del — delete for both")
-    send(a, msg, MAIN_KB); send(b, msg, MAIN_KB)
+    for x, y in ((a, b), (b, a)):
+        tier = "⭐ Premium user" if is_premium(y) else "👤 Normal user"
+        send(x, f"🎉 <b>Partner found</b> | {tier}\n\n"
+                "/next — skip to a new partner\n"
+                "/stop — end the dialogue\n"
+                "/link — share your telegram profile", MAIN_KB)
 
 # ---------------------------------------------------------------- keyboards
 BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM, BTN_SHARE = \
@@ -386,28 +387,30 @@ def cmd_start(uid, payload=None):
 def cmd_next(uid):
     ensure_user({"id": uid}); refill(uid)
     if not is_premium(uid) and u(uid)["searches"] <= 0:
-        send(uid, "🚫 <b>Out of searches today.</b>\n\n⭐ /premium = unlimited · 🎁 /invite friends to earn more"); return
+        send(uid, "🚫 <b>Out of searches</b>\n\n⭐ /premium — unlimited searches\n🎁 /invite — earn more searches"); return
     p = end_pair(uid)
-    if p: send(p, "⚠️ Your partner left the chat. Tap ➡️ Next for a new one.", MAIN_KB)
+    if p:
+        send(uid, "👋 <b>You ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
+        send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
     if not is_premium(uid):
         db.execute("UPDATE users SET searches=searches-1 WHERE id=?", (uid,)); db.commit()
     db.execute("INSERT OR REPLACE INTO queue(user_id,joined) VALUES(?,?)", (uid, int(time.time())))
     db.execute("UPDATE users SET state='queued' WHERE id=?", (uid,)); db.commit()
     pref = get_pref(uid) if is_premium(uid) else "any"
-    lines = ["🔎 <b>Searching for a stranger…</b>"]
+    lines = ["🔍 <b>Searching for a new partner...</b>"]
     if pref in ("f", "m"):
-        lines.append(f"🎯 Filter ON: <b>{'❤️ Girl' if pref == 'f' else '😏 Boy'}</b> — you'll only connect with a {('girl' if pref=='f' else 'boy')}.")
-    lines.append("<i>We'll connect you the moment someone's available. Hang tight!</i>")
+        lines.append("")
+        lines.append(f"🎯 Filter — {'❤️ Girl' if pref == 'f' else '😏 Boy'} only")
     kb = None
     if pref in ("f", "m"):
-        kb = cb_kb([[{"text": "🎲 Match anyone (clear filter)", "callback_data": "pref:any"}]])
+        kb = cb_kb([[{"text": "🎲 Match anyone", "callback_data": "pref:any"}]])
     send(uid, "\n".join(lines), kb)
     try_match()
 
 def cmd_stop(uid):
     p = end_pair(uid)
-    send(uid, "🛑 <b>Chat ended.</b> Tap ➡️ Next when you want a new partner.", MAIN_KB)
-    if p: send(p, "⚠️ Your partner ended the chat. Tap ➡️ Next.", MAIN_KB)
+    send(uid, "👋 <b>You ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
+    if p: send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
 
 def cmd_link(uid):
     p = get_partner(uid)
@@ -488,7 +491,7 @@ def cmd_block(uid):
     db.execute("INSERT OR IGNORE INTO blocks(owner,blocked,ts) VALUES(?,?,?)", (uid, p, int(time.time()))); db.commit()
     end_pair(uid)
     send(uid, "🚫 Blocked & left the chat.")
-    send(p, "⚠️ Your partner left. Tap ➡️ Next.", MAIN_KB)
+    send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
 
 def cmd_stats(uid, mid=None):
     """Admin-only dashboard."""
@@ -750,7 +753,7 @@ def handle(msg):
 
         # ---- everyone ----
         simple = {
-            "next": cmd_next, "stop": cmd_stop, "link": cmd_link, "profile": cmd_profile,
+            "next": cmd_next, "search": cmd_next, "stop": cmd_stop, "link": cmd_link, "profile": cmd_profile,
             "premium": cmd_premium, "invite": cmd_invite, "blocklist": cmd_blocklist,
             "media": cmd_media, "block": cmd_block, "share": cmd_share,
             "rules": lambda x: send(x, RULES),
