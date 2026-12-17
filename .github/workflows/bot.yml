@@ -1,0 +1,76 @@
+name: tg-roulette bot
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: tg-roulette-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: deps
+        run: pip install requests
+      - name: restore state + write config
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_ID: ${{ secrets.ADMIN_ID }}
+          UPI_ID: ${{ secrets.UPI_ID }}
+          STATE_PAT: ${{ secrets.STATE_PAT }}
+          STATE_REPO: ${{ secrets.STATE_REPO }}
+        run: |
+          set -e
+          mkdir -p ~/.config/tg-roulette
+          python3 - <<'PY'
+          import json, os
+          cfg = {
+            "token": os.environ["BOT_TOKEN"],
+            "admin_id": int(os.environ.get("ADMIN_ID", "0") or 0),
+            "upi_id": os.environ.get("UPI_ID", ""),
+            "upi_qr": "",
+            "free_searches_per_day": 20,
+            "invite_reward": 5,
+            "premium_price": 99,
+            "premium_days": 30,
+          }
+          json.dump(cfg, open(os.path.expanduser("~/.config/tg-roulette/config.json"), "w"), indent=2)
+          PY
+          export STATE_DIR=/tmp/tg-state
+          export STATE_REPO="${STATE_REPO:-Kira4kamv-glitch/tg-roulette-state}"
+          git clone "https://x-access-token:${STATE_PAT}@github.com/${STATE_REPO}.git" "$STATE_DIR" 2>/dev/null || true
+          if [ -f "$STATE_DIR/bot.db" ]; then cp "$STATE_DIR/bot.db" ~/.config/tg-roulette/bot.db; echo "state restored"; else echo "no prior state"; fi
+      - name: run bot (5h40m window)
+        env:
+          RUN_MINUTES: "340"
+          SAVE_INTERVAL: "90"
+          STATE_PAT: ${{ secrets.STATE_PAT }}
+          STATE_REPO: ${{ secrets.STATE_REPO }}
+          STATE_DIR: /tmp/tg-state
+        run: |
+          python3 save_state.py loop &
+          SAVER=$!
+          python3 bot.py || true
+          kill $SAVER 2>/dev/null || true
+          python3 save_state.py || true
+      - name: handoff to next run
+        if: always()
+        env:
+          STATE_PAT: ${{ secrets.STATE_PAT }}
+        run: |
+          curl -s -X POST \
+            -H "Authorization: token ${STATE_PAT}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/Kira4kamv-glitch/tg-roulette/actions/workflows/bot.yml/dispatches \
+            -d '{"ref":"main"}' || true
