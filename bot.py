@@ -14,6 +14,7 @@ Design:
 Config: ~/.config/tg-roulette/config.json   ->  run: python3 bot.py
 """
 import json, os, sqlite3, time, html, traceback, threading, random
+from urllib.parse import quote
 import requests
 
 CONFIG_PATH = os.path.expanduser("~/.config/tg-roulette/config.json")
@@ -231,11 +232,12 @@ def pair(a, b):
     send(a, msg, MAIN_KB); send(b, msg, MAIN_KB)
 
 # ---------------------------------------------------------------- keyboards
-BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM = \
-    "🔍 Find Girl", "🔍 Find Boy", "➡️ Next", "🛑 Stop", "👤 Profile", "⭐ Premium"
+BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM, BTN_SHARE = \
+    "🔍 Find Girl", "🔍 Find Boy", "➡️ Next", "🛑 Stop", "👤 Profile", "⭐ Premium", "📤 Share"
 MAIN_KB = {"keyboard": [[{"text": BTN_GIRL}, {"text": BTN_BOY}],
                         [{"text": BTN_NEXT}, {"text": BTN_STOP}],
-                        [{"text": BTN_PROF}, {"text": BTN_PREM}]], "resize_keyboard": True}
+                        [{"text": BTN_PROF}, {"text": BTN_PREM}],
+                        [{"text": BTN_SHARE}]], "resize_keyboard": True}
 def cb_kb(rows): return {"inline_keyboard": rows}
 def back_kb(): return cb_kb([[{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
 
@@ -345,7 +347,8 @@ def invite_text_kb(uid):
            f"👥 You've invited: <b>{r['invites']}</b>\n\n"
            "🔗 Your link:\n"
            f"<code>https://t.me/{get_meta('bot_username','')}?start=ref_{uid}</code>")
-    return txt, cb_kb([[{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
+    return txt, cb_kb([[{"text": "📤 Share with friends", "url": share_url(uid)}],
+                       [{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
 
 def show_home(uid, mid=None):
     txt, kb = home_text(uid), home_kb()
@@ -443,6 +446,19 @@ def send_qr(uid):
 
 def cmd_invite(uid):
     txt, kb = invite_text_kb(uid); send(uid, txt, kb)
+
+def share_url(uid):
+    link = f"https://t.me/{get_meta('bot_username','')}?start=ref_{uid}"
+    txt = "👀 Chat with random strangers — 100% anonymous. Try it:"
+    return f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(txt, safe='')}"
+
+def cmd_share(uid):
+    link = f"https://t.me/{get_meta('bot_username','')}?start=ref_{uid}"
+    send(uid, "📤 <b>Share &amp; earn</b>\n\n"
+              f"Every friend who joins with your link = <b>+{CFG['invite_reward']} searches</b>.\n\n"
+              f"Your link (tap to copy):\n<code>{link}</code>\n\n"
+              "Tap below to share it 👇",
+         cb_kb([[{"text": "📤 Share with friends", "url": share_url(uid)}]]))
 
 def cmd_blocklist(uid):
     rows = db.execute("SELECT blocked FROM blocks WHERE owner=?", (uid,)).fetchall()
@@ -650,6 +666,7 @@ def handle(msg):
     if text == BTN_STOP: cmd_stop(uid); return
     if text == BTN_PROF: cmd_profile(uid); return
     if text == BTN_PREM: cmd_premium(uid); return
+    if text == BTN_SHARE: cmd_share(uid); return
 
     if text.startswith("/"):
         parts = text.split()
@@ -698,7 +715,7 @@ def handle(msg):
         simple = {
             "next": cmd_next, "stop": cmd_stop, "link": cmd_link, "profile": cmd_profile,
             "premium": cmd_premium, "invite": cmd_invite, "blocklist": cmd_blocklist,
-            "media": cmd_media, "block": cmd_block,
+            "media": cmd_media, "block": cmd_block, "share": cmd_share,
             "rules": lambda x: send(x, RULES),
             "del": lambda x: cmd_del(x, msg.get("reply_to_message", {}).get("message_id")),
         }
@@ -843,6 +860,7 @@ def main():
         {"command": "profile", "description": "👤 View or edit your profile"},
         {"command": "premium", "description": "⭐ Get PREMIUM access"},
         {"command": "invite", "description": "🎁 Invite friends and earn searches"},
+        {"command": "share", "description": "📤 Share the bot & earn searches"},
         {"command": "blocklist", "description": "🚫 See all blocked users"},
         {"command": "del", "description": "🗑 Delete your own message for both sides"},
     ])
