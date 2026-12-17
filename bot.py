@@ -659,6 +659,22 @@ def handle(msg):
         send(uid, "🛠 <b>Quick maintenance.</b>\nWe'll be back in a few minutes — please try again shortly. 🥀")
         return
 
+    # ---- admin: reveal sticker / custom-emoji IDs ----
+    if uid == ADMIN and "sticker" in msg:
+        st = msg["sticker"]
+        send(uid, "🧩 <b>Sticker detected</b>\n"
+                  f"file_id: <code>{st['file_id']}</code>\n"
+                  f"emoji: {st.get('emoji','—')}\n"
+                  f"custom_emoji: {st.get('is_custom_emoji', False)}\n\n"
+                  "<i>Buttons can only show text, so use this sticker's emoji on the button "
+                  "(or I can send this sticker as a message when the button is tapped).</i>")
+        return
+    if uid == ADMIN:
+        for e in (msg.get("entities") or []):
+            if e.get("type") == "custom_emoji":
+                send(uid, f"😀 <b>Custom emoji</b>\nid: <code>{e.get('custom_emoji_id')}</code>")
+                return
+
     # ---- reply-keyboard buttons ----
     if text == BTN_GIRL: find_with(uid, "f"); return
     if text == BTN_BOY:  find_with(uid, "m"); return
