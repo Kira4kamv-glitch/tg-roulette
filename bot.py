@@ -476,10 +476,9 @@ def cmd_stats(uid, mid=None):
            f"⏳ Pending payments: <b>{pending}</b>\n"
            "━━━━━━━━━━━━━━━\n"
            f"<i>{time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}</i>")
-    kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": "stats:refresh"}]])
+    kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": "stats:refresh"},
+                 {"text": f"⏳ Pending ({pending})", "callback_data": "pending:open"}]])
     edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
-
-# ---- audit & bulk-revoke unpaid premium ----
 def free_premium_users():
     now = int(time.time())
     return db.execute(
@@ -527,6 +526,37 @@ def do_revoke_free(uid, mid=None):
     t = (f"✅ <b>Done.</b>\nRevoked Premium from <b>{n}</b> account(s) "
          f"and sent them the notice.")
     edit(uid, mid, t, back_kb()) if mid else send(uid, t)
+
+# ---- pending payments inbox ----
+def pending_payments():
+    return db.execute(
+        """SELECT p.*, u.nickname FROM payments p LEFT JOIN users u ON u.id=p.user_id
+           WHERE p.status='pending' ORDER BY p.ts DESC""").fetchall()
+
+def cmd_pending(uid, mid=None):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    rows = pending_payments()
+    if not rows:
+        t = "✅ <b>No pending payments.</b>\nYou're all caught up!"
+        edit(uid, mid, t, back_kb()) if mid else send(uid, t); return
+    lines = [f"💳 <b>PENDING PAYMENTS — {len(rows)}</b>\n"
+             "━━━━━━━━━━━━━━━"]
+    kb = []
+    for r in rows[:10]:
+        when = time.strftime("%d %b %H:%M", time.localtime(r["ts"]))
+        nm = html.escape(r["nickname"] or "Stranger")
+        lines.append(f"👤 <b>{nm}</b>  ·  🆔 <code>{r['user_id']}</code>\n"
+                     f"     💵 ₹{r['amount']}  ·  🕒 {when}")
+        kb.append([{"text": f"✅ Approve {nm}", "callback_data": f"approve:{r['user_id']}"},
+                   {"text": f"❌ Reject", "callback_data": f"reject:{r['user_id']}"}])
+    if len(rows) > 10:
+        lines.append(f"\n…and <b>{len(rows)-10}</b> more")
+    lines.append("\nTap <b>Approve</b> to activate Premium, or <b>Reject</b> to decline.")
+    kb.append([{"text": "🔄 Refresh", "callback_data": "pending:refresh"},
+               {"text": "⬅️ Back", "callback_data": "menu:home"}])
+    txt = "\n".join(lines)
+    edit(uid, mid, txt, cb_kb(kb)) if mid else send(uid, txt, cb_kb(kb))
 
 def cmd_del(uid, reply_to=None):
     if not reply_to:
@@ -628,6 +658,8 @@ def handle(msg):
             cmd_stats(uid); return
         if cmd in ("freeloaders", "audit", "unpaid"):
             cmd_freeloaders(uid); return
+        if cmd in ("pending", "payments"):
+            cmd_pending(uid); return
 
         # ---- everyone ----
         simple = {
@@ -670,14 +702,15 @@ def handle_cb(cb):
         if data.startswith("approve"):
             db.execute("UPDATE payments SET status='approved' WHERE user_id=? AND status='pending'", (target,)); db.commit()
             grant_premium(target, CFG["premium_days"], by=ADMIN)
-            edit(uid, mid, f"✅ Approved premium for <code>{target}</code>.")
         else:
-            edit(uid, mid, f"❌ Rejected payment for <code>{target}</code>.")
+            db.execute("UPDATE payments SET status='rejected' WHERE user_id=? AND status='pending'", (target,)); db.commit()
             send(target, "❌ Your payment could not be verified. Please contact support.")
+        cmd_pending(uid, mid)   # refresh the inbox
         return
 
     # ---- menu navigation ----
     if data == "stats:refresh": cmd_stats(uid, mid); return
+    if data in ("pending:open", "pending:refresh"): cmd_pending(uid, mid); return
     if data == "revokefree:yes":
         do_revoke_free(uid, mid); return
     if data == "menu:home": show_home(uid, mid); return
