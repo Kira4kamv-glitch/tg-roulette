@@ -91,6 +91,25 @@ def edit(chat, mid, text, kb=None):
 
 def answer_cb(cid, text=""): return api("answerCallbackQuery", callback_query_id=cid, text=text)
 
+def send_photo(chat, path, caption=None):
+    """sendPhoto needs multipart/form-data (api() posts JSON, which can't carry a file)."""
+    for _ in range(3):
+        try:
+            with open(path, "rb") as f:
+                data = {"chat_id": chat}
+                if caption:
+                    data["caption"] = caption; data["parse_mode"] = "HTML"
+                r = requests.post(f"{API}/sendPhoto", data=data, files={"photo": f}, timeout=60)
+                j = r.json()
+            if j.get("ok"): return j["result"]
+            if j.get("error_code") == 429:
+                time.sleep(j.get("parameters", {}).get("retry_after", 3)); continue
+            print("sendPhoto error:", j.get("description"))
+            return None
+        except Exception:
+            traceback.print_exc(); time.sleep(1.5)
+    return None
+
 # ---------------------------------------------------------------- helpers
 MEDIA_TYPES = ["text", "photo", "video", "voice", "audio", "sticker", "animation", "document", "video_note"]
 MSG_KIND = {k: k for k in MEDIA_TYPES}
@@ -404,8 +423,7 @@ def send_qr(uid):
               f"UPI ID: <code>{CFG.get('upi_id','')}</code>\n"
               f"<i>Scan the QR below, or tap the ID to copy.</i>")
     if qr and os.path.exists(qr):
-        api("sendPhoto", chat_id=uid, photo=open(qr, "rb"),
-            caption=f"📲 Scan to pay ₹{CFG['premium_price']} to {CFG.get('upi_id','')}")
+        send_photo(uid, qr, caption=f"📲 Scan to pay ₹{CFG['premium_price']} to {CFG.get('upi_id','')}")
     else:
         send(uid, "<i>(QR unavailable — pay to the UPI ID above.)</i>")
     send(uid, "After paying, tap 👇", cb_kb([[{"text": "✅ I've paid", "callback_data": "prem:paid"}]]))
