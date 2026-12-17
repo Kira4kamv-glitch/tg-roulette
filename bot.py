@@ -58,6 +58,13 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """)
 db.commit()
 
+# ---- migrations (add columns on existing DBs) ----
+def ensure_col(table, col, decl):
+    cols = [r["name"] for r in db.execute(f"PRAGMA table_info({table})").fetchall()]
+    if col not in cols:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}"); db.commit()
+ensure_col("users", "last_seen", "INTEGER DEFAULT 0")
+
 # ---------------------------------------------------------------- api
 def api(method, **params):
     for _ in range(3):
@@ -98,6 +105,9 @@ def ensure_user(tg):
         db.execute("INSERT INTO users(id,created) VALUES(?,?)", (uid, int(time.time()))); db.commit()
         refill(uid)
     return u(uid)
+
+def touch(uid):
+    db.execute("UPDATE users SET last_seen=? WHERE id=?", (int(time.time()), uid)); db.commit()
 
 def refill(uid):
     now = int(time.time()); r = u(uid)
@@ -405,6 +415,40 @@ def cmd_block(uid):
     send(uid, "🚫 Blocked & left the chat.")
     send(p, "⚠️ Your partner left. Tap ➡️ Next.", MAIN_KB)
 
+def cmd_stats(uid, mid=None):
+    """Admin-only dashboard."""
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    now = int(time.time())
+    def one(q, *a):
+        r = db.execute(q, a).fetchone(); return r[0] if r and r[0] is not None else 0
+    total    = one("SELECT COUNT(*) FROM users")
+    prem     = one("SELECT COUNT(*) FROM users WHERE premium_until > ?", now)
+    paid     = one("SELECT COUNT(DISTINCT user_id) FROM payments WHERE status='approved'")
+    revenue  = one("SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='approved'")
+    pending  = one("SELECT COUNT(*) FROM payments WHERE status='pending'")
+    chatting = one("SELECT COUNT(*) FROM users WHERE state='chatting'")
+    searching= one("SELECT COUNT(*) FROM queue")
+    online5  = one("SELECT COUNT(*) FROM users WHERE last_seen > ?", now - 300)
+    online15 = one("SELECT COUNT(*) FROM users WHERE last_seen > ?", now - 900)
+    online60 = one("SELECT COUNT(*) FROM users WHERE last_seen > ?", now - 3600)
+    new24    = one("SELECT COUNT(*) FROM users WHERE created > ?", now - 86400)
+    new7     = one("SELECT COUNT(*) FROM users WHERE created > ?", now - 7 * 86400)
+    txt = ("📊 <b>ADMIN STATS</b>\n"
+           "━━━━━━━━━━━━━━━\n"
+           f"👥 <b>Total users:</b> {total}\n"
+           f"🆕 New: <b>{new24}</b> (24h) · <b>{new7}</b> (7d)\n\n"
+           f"🟢 <b>Online now:</b> {online5}\n"
+           f"     15 min: {online15} · 1 h: {online60}\n"
+           f"💬 <b>In chat:</b> {chatting}  ·  🔎 Searching: {searching}\n\n"
+           f"⭐ <b>Premium active:</b> {prem}\n"
+           f"💳 <b>Paid users:</b> {paid}  ·  💰 <b>₹{revenue}</b> earned\n"
+           f"⏳ Pending payments: <b>{pending}</b>\n"
+           "━━━━━━━━━━━━━━━\n"
+           f"<i>{time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}</i>")
+    kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": "stats:refresh"}]])
+    edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
+
 def cmd_del(uid, reply_to=None):
     if not reply_to:
         send(uid, "↩️ Reply to one of your messages with /del to delete it for both sides."); return
@@ -458,7 +502,7 @@ def relay(uid, msg):
 # ---------------------------------------------------------------- dispatch
 def handle(msg):
     uid = msg["from"]["id"]; text = (msg.get("text") or "").strip()
-    ensure_user(msg["from"])
+    ensure_user(msg["from"]); touch(uid)
 
     # ---- reply-keyboard buttons ----
     if text == BTN_GIRL: find_with(uid, "f"); return
@@ -501,6 +545,8 @@ def handle(msg):
             return
         if cmd in ("whoami", "myid"):
             send(uid, f"🆔 Your id: <code>{uid}</code>\nAdmin: {'✅ yes' if uid == ADMIN else 'no'}"); return
+        if cmd in ("stats", "admin", "dashboard"):
+            cmd_stats(uid); return
 
         # ---- everyone ----
         simple = {
@@ -533,7 +579,7 @@ def handle(msg):
 
 def handle_cb(cb):
     uid = cb["from"]["id"]; data = cb.get("data", ""); mid = cb["message"]["message_id"]
-    answer_cb(cb["id"])
+    answer_cb(cb["id"]); touch(uid)
 
     # ---- admin approve/reject ----
     if data.startswith("approve:") or data.startswith("reject:"):
@@ -541,6 +587,7 @@ def handle_cb(cb):
             answer_cb(cb["id"], "Admin only"); return
         target = int(data.split(":", 1)[1])
         if data.startswith("approve"):
+            db.execute("UPDATE payments SET status='approved' WHERE user_id=? AND status='pending'", (target,)); db.commit()
             grant_premium(target, CFG["premium_days"], by=ADMIN)
             edit(uid, mid, f"✅ Approved premium for <code>{target}</code>.")
         else:
@@ -549,6 +596,7 @@ def handle_cb(cb):
         return
 
     # ---- menu navigation ----
+    if data == "stats:refresh": cmd_stats(uid, mid); return
     if data == "menu:home": show_home(uid, mid); return
     if data == "menu:rules": edit(uid, mid, RULES, back_kb()); return
     if data == "menu:how": edit(uid, mid, HOW, back_kb()); return
