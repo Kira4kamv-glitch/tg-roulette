@@ -1,0 +1,26 @@
+name: keepalive
+
+# Commits a small heartbeat twice a month so the repo never goes 60 days
+# "inactive" — which is what makes GitHub auto-disable scheduled workflows.
+
+on:
+  schedule:
+    - cron: "0 2 1,15 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  beat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: heartbeat
+        run: |
+          date -u +"%Y-%m-%dT%H:%M:%SZ keepalive" > .heartbeat
+          git config user.email "keepalive@users.noreply.github.com"
+          git config user.name "keepalive-bot"
+          git add .heartbeat
+          git commit -m "keepalive heartbeat" || echo "nothing to commit"
+          git push || echo "push skipped"

@@ -1,0 +1,31 @@
+name: watchdog
+
+# Every 6 hours, checks whether the bot is actually polling.
+# If it's NOT (getUpdates returns ok:true instead of the 409 conflict a live
+# bot produces), it DMs the admin so the bot is never silently offline.
+
+on:
+  schedule:
+    - cron: "30 */6 * * *"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: bot alive?
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_ID: ${{ secrets.ADMIN_ID }}
+        run: |
+          RESP=$(curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?timeout=1")
+          echo "$RESP" | head -c 200; echo
+          if echo "$RESP" | grep -q '"ok":true'; then
+            echo "Bot is DOWN — alerting admin"
+            curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${ADMIN_ID}" \
+              --data-urlencode "text=⚠️ tg-roulette looks OFFLINE (no bot is polling). Please check the GitHub Actions runs." \
+              >/dev/null
+          else
+            echo "Bot is UP (409 conflict = a live instance is polling)"
+          fi
