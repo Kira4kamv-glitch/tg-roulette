@@ -176,7 +176,7 @@ def grant_premium(user_id, days, by=None):
     db.execute("UPDATE users SET premium_until=? WHERE id=?", (until, user_id)); db.commit()
     when = time.strftime("%Y-%m-%d", time.localtime(until))
     send(user_id, f"🎉 <b>Premium activated!</b>\n\n✅ Status: <b>Active</b>\n📅 Expires: <b>{when}</b> ({days} days)\n\n"
-                  f"Tap 🎯 /filter or the <b>🔍 Find Girl</b> / <b>🔍 Find Boy</b> buttons to choose who you meet.", MAIN_KB)
+                  f"Tap 🎯 /filter or the <b>❤️ Find Girl</b> / <b>😏 Find Boy</b> buttons to choose who you meet.", MAIN_KB)
     if by is not None:
         send(by, f"✅ Premium granted to <code>{user_id}</code> for {days} days (until {when}).")
     return True
@@ -233,7 +233,10 @@ def pair(a, b):
 
 # ---------------------------------------------------------------- keyboards
 BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM, BTN_SHARE = \
-    "🔍 Find Girl", "🔍 Find Boy", "➡️ Next", "🛑 Stop", "👤 Profile", "⭐ Premium", "📤 Share"
+    "❤️ Find Girl", "😏 Find Boy", "➡️ Next", "🛑 Stop", "👤 Profile", "⭐ Premium", "📤 Share"
+# sticker file_ids (Girl = ❤️, Boy = 😏) — sent as a message when the matching button is tapped
+GIRL_STICKER = "CAACAgIAAxkBAAIDP2sjdVHmDwMAAVQPlwRLsCDmONmvsQACJgADYs-kG1NJy_MlVCscPQQ"
+BOY_STICKER  = "CAACAgUAAxkBAAIDQWsjdXHaSbbjq-SGx4FrZvBcrFEhAAK4HAACkpDoVO_Sg7jDKKZcPQQ"
 MAIN_KB = {"keyboard": [[{"text": BTN_GIRL}, {"text": BTN_BOY}],
                         [{"text": BTN_NEXT}, {"text": BTN_STOP}],
                         [{"text": BTN_PROF}, {"text": BTN_PREM}],
@@ -317,8 +320,8 @@ def premium_text_kb(uid):
                f"Status: {status_line(uid)}\n"
                f"📅 Expires: <b>{t}</b>\n\n"
                "Choose who you meet 👇")
-        kb = cb_kb([[{"text": "👧 Find Girl", "callback_data": "gf"},
-                    {"text": "👦 Find Boy", "callback_data": "gb"}],
+        kb = cb_kb([[{"text": "❤️ Find Girl", "callback_data": "gf"},
+                    {"text": "😏 Find Boy", "callback_data": "gb"}],
                    [{"text": "🎲 Any", "callback_data": "pref:any"}],
                    [{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
         return txt, kb
@@ -380,7 +383,7 @@ def cmd_next(uid):
     pref = get_pref(uid) if is_premium(uid) else "any"
     lines = ["🔎 <b>Searching for a stranger…</b>"]
     if pref in ("f", "m"):
-        lines.append(f"🎯 Filter ON: <b>{'👧 Girl' if pref == 'f' else '👦 Boy'}</b> — you'll only connect with a {('girl' if pref=='f' else 'boy')}.")
+        lines.append(f"🎯 Filter ON: <b>{'❤️ Girl' if pref == 'f' else '😏 Boy'}</b> — you'll only connect with a {('girl' if pref=='f' else 'boy')}.")
     lines.append("<i>We'll connect you the moment someone's available. Hang tight!</i>")
     kb = None
     if pref in ("f", "m"):
@@ -611,18 +614,22 @@ def cmd_del(uid, reply_to=None):
     api("deleteMessage", chat_id=uid, message_id=reply_to)
     send(uid, "🗑 Deleted for both sides.")
 
+def send_sticker(chat, file_id):
+    return api("sendSticker", chat_id=chat, sticker=file_id)
+
 def find_with(uid, pref):
     if not is_premium(uid):
         send(uid, "🎯 Choosing <b>Girl</b> / <b>Boy</b> is a ⭐ <b>Premium</b> feature.",
              cb_kb([[{"text": "⭐ Get Premium", "callback_data": "menu:premium"}]])); return
     set_meta(f"pref_{uid}", pref)
-    send(uid, f"🎯 Filter: <b>{'👧 Girl' if pref=='f' else '👦 Boy'}</b>")
+    send_sticker(uid, GIRL_STICKER if pref == "f" else BOY_STICKER)   # the real sticker on tap
+    send(uid, f"🎯 Matching: <b>{'❤️ Girls' if pref == 'f' else '😏 Boys'}</b>")
     cmd_next(uid)
 
 def ask_filter(uid, mid=None):
     txt = "🎯 <b>Who do you want to meet?</b>"
-    kb = cb_kb([[{"text": "👧 Find Girl", "callback_data": "gf"},
-                 {"text": "👦 Find Boy", "callback_data": "gb"}],
+    kb = cb_kb([[{"text": "❤️ Find Girl", "callback_data": "gf"},
+                 {"text": "😏 Find Boy", "callback_data": "gb"}],
                 [{"text": "🎲 Any", "callback_data": "pref:any"}],
                 [{"text": "⬅️ Back", "callback_data": "menu:home"}]])
     edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
@@ -808,7 +815,7 @@ def handle_cb(cb):
     if data.startswith("pref:"):
         p = data.split(":", 1)[1]
         set_meta(f"pref_{uid}", p)
-        label = {"any": "🎲 Anyone", "f": "👧 Girl", "m": "👦 Boy"}.get(p, p)
+        label = {"any": "🎲 Anyone", "f": "❤️ Girl", "m": "😏 Boy"}.get(p, p)
         edit(uid, mid, f"🎯 Filter set: <b>{label}</b>.\n<i>Looking for someone…</i>", back_kb())
         try_match()          # if already queued, try to connect immediately
         return
