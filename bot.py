@@ -594,7 +594,7 @@ def cmd_pending(uid, mid=None):
         lines.append(f"👤 <b>{nm}</b>  ·  🆔 <code>{r['user_id']}</code>\n"
                      f"     💵 ₹{r['amount']}  ·  🕒 {when}")
         kb.append([{"text": f"✅ Approve {nm}", "callback_data": f"approve:{r['user_id']}"},
-                   {"text": f"❌ Reject", "callback_data": f"reject:{r['user_id']}"}])
+                   {"text": "❌ Reject", "callback_data": f"reject:{r['user_id']}"}])
     if len(rows) > 10:
         lines.append(f"\n…and <b>{len(rows)-10}</b> more")
     lines.append("\nTap <b>Approve</b> to activate Premium, or <b>Reject</b> to decline.")
@@ -775,6 +775,8 @@ def handle(msg):
 
     # ---- normal chat message ----
     if get_partner(uid): relay(uid, msg)
+    elif db.execute("SELECT 1 FROM queue WHERE user_id=?", (uid,)).fetchone():
+        send(uid, "🔎 <b>Still searching…</b>\nYou'll be connected the moment someone's available.", MAIN_KB)
     else: send(uid, "You're not in a chat. Tap ➡️ Next to find a partner.", MAIN_KB)
 
 def handle_cb(cb):
