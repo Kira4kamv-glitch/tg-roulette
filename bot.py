@@ -370,13 +370,10 @@ def cmd_next(uid):
     db.execute("INSERT OR REPLACE INTO queue(user_id,joined) VALUES(?,?)", (uid, int(time.time())))
     db.execute("UPDATE users SET state='queued' WHERE id=?", (uid,)); db.commit()
     pref = get_pref(uid) if is_premium(uid) else "any"
-    qn = db.execute("SELECT COUNT(*) c FROM queue").fetchone()["c"]
-    online = db.execute("SELECT COUNT(*) c FROM users WHERE last_seen > ?", (int(time.time()) - 300,)).fetchone()["c"]
     lines = ["🔎 <b>Searching for a stranger…</b>"]
     if pref in ("f", "m"):
         lines.append(f"🎯 Filter ON: <b>{'👧 Girl' if pref == 'f' else '👦 Boy'}</b> — you'll only connect with a {('girl' if pref=='f' else 'boy')}.")
-    lines.append(f"👥 In queue: <b>{qn}</b> · 🟢 online now: <b>{online}</b>")
-    lines.append("<i>We'll connect you the moment someone matches.</i>")
+    lines.append("<i>We'll connect you the moment someone's available. Hang tight!</i>")
     kb = None
     if pref in ("f", "m"):
         kb = cb_kb([[{"text": "🎲 Match anyone (clear filter)", "callback_data": "pref:any"}]])
