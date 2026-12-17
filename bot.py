@@ -13,7 +13,7 @@ Design:
 Config: ~/.config/tg-roulette/config.json
 Run:    python3 bot.py
 """
-import json, os, sqlite3, time, html, traceback
+import json, os, sqlite3, time, html, traceback, threading, random
 import requests
 
 CONFIG_PATH = os.path.expanduser("~/.config/tg-roulette/config.json")
@@ -413,6 +413,18 @@ def cmd_del(uid, reply_to=None):
     api("deleteMessage", chat_id=uid, message_id=reply_to)
     send(uid, "🗑 Deleted for both sides.")
 
+def _deliver(p, uid, msg_id, delay):
+    """show 'typing…' in the partner's chat, then relay."""
+    try:
+        api("sendChatAction", chat_id=p, action="typing")
+        if delay > 0: time.sleep(delay)
+        copy = api("copyMessage", chat_id=p, from_chat_id=uid, message_id=msg_id)
+        if copy:
+            db.execute("INSERT OR REPLACE INTO msgmap(mid,owner,partner,pmsg,ts) VALUES(?,?,?,?,?)",
+                       (msg_id, uid, p, copy["message_id"], int(time.time()))); db.commit()
+    except Exception:
+        traceback.print_exc()
+
 def relay(uid, msg):
     p = get_partner(uid)
     if not p: return
@@ -420,10 +432,11 @@ def relay(uid, msg):
     if kind is None: return
     if kind not in set((u(p)["media"] or "").split(",")):
         send(uid, f"⚠️ Your partner doesn't accept {kind}. Not delivered."); return
-    copy = api("copyMessage", chat_id=p, from_chat_id=uid, message_id=msg["message_id"])
-    if copy:
-        db.execute("INSERT OR REPLACE INTO msgmap(mid,owner,partner,pmsg,ts) VALUES(?,?,?,?,?)",
-                   (msg["message_id"], uid, p, copy["message_id"], int(time.time()))); db.commit()
+    # natural 'typing…' delay: longer for longer texts
+    txt = msg.get("text") or msg.get("caption") or ""
+    delay = min(2.6, 0.5 + len(txt) * 0.025) if txt else 0.7
+    delay = delay * random.uniform(0.8, 1.25)
+    threading.Thread(target=_deliver, args=(p, uid, msg["message_id"], delay), daemon=True).start()
 
 # ---------------------------------------------------------------- dispatch
 def handle(msg):
