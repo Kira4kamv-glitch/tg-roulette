@@ -369,7 +369,18 @@ def cmd_next(uid):
         db.execute("UPDATE users SET searches=searches-1 WHERE id=?", (uid,)); db.commit()
     db.execute("INSERT OR REPLACE INTO queue(user_id,joined) VALUES(?,?)", (uid, int(time.time())))
     db.execute("UPDATE users SET state='queued' WHERE id=?", (uid,)); db.commit()
-    send(uid, "🔎 <b>Searching for a stranger…</b>\n<i>Hang tight!</i>")
+    pref = get_pref(uid) if is_premium(uid) else "any"
+    qn = db.execute("SELECT COUNT(*) c FROM queue").fetchone()["c"]
+    online = db.execute("SELECT COUNT(*) c FROM users WHERE last_seen > ?", (int(time.time()) - 300,)).fetchone()["c"]
+    lines = ["🔎 <b>Searching for a stranger…</b>"]
+    if pref in ("f", "m"):
+        lines.append(f"🎯 Filter ON: <b>{'👧 Girl' if pref == 'f' else '👦 Boy'}</b> — you'll only connect with a {('girl' if pref=='f' else 'boy')}.")
+    lines.append(f"👥 In queue: <b>{qn}</b> · 🟢 online now: <b>{online}</b>")
+    lines.append("<i>We'll connect you the moment someone matches.</i>")
+    kb = None
+    if pref in ("f", "m"):
+        kb = cb_kb([[{"text": "🎲 Match anyone (clear filter)", "callback_data": "pref:any"}]])
+    send(uid, "\n".join(lines), kb)
     try_match()
 
 def cmd_stop(uid):
@@ -740,8 +751,12 @@ def handle_cb(cb):
     if data == "gf": find_with(uid, "f"); return
     if data == "gb": find_with(uid, "m"); return
     if data.startswith("pref:"):
-        set_meta(f"pref_{uid}", data.split(":", 1)[1])
-        edit(uid, mid, "🎯 Preference saved. Tap ➡️ Next to search.", back_kb()); return
+        p = data.split(":", 1)[1]
+        set_meta(f"pref_{uid}", p)
+        label = {"any": "🎲 Anyone", "f": "👧 Girl", "m": "👦 Boy"}.get(p, p)
+        edit(uid, mid, f"🎯 Filter set: <b>{label}</b>.\n<i>Looking for someone…</i>", back_kb())
+        try_match()          # if already queued, try to connect immediately
+        return
 
     # ---- media toggles ----
     if data.startswith("media:"):
