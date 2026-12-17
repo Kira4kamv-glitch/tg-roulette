@@ -237,10 +237,23 @@ BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM, BTN_SHARE = \
 # sticker file_ids (Girl = ❤️, Boy = 😏) — sent as a message when the matching button is tapped
 GIRL_STICKER = "CAACAgIAAxkBAAIDP2sjdVHmDwMAAVQPlwRLsCDmONmvsQACJgADYs-kG1NJy_MlVCscPQQ"
 BOY_STICKER  = "CAACAgUAAxkBAAIDQWsjdXHaSbbjq-SGx4FrZvBcrFEhAAK4HAACkpDoVO_Sg7jDKKZcPQQ"
-MAIN_KB = {"keyboard": [[{"text": BTN_GIRL}, {"text": BTN_BOY}],
+# Buttons can carry a custom-emoji icon (Bot API 9.4+) if the bot owner has Telegram Premium.
+def _kb_gb():
+    g = {"text": BTN_GIRL}; b = {"text": BTN_BOY}
+    if get_meta("icon_girl"): g["icon_custom_emoji_id"] = get_meta("icon_girl")
+    if get_meta("icon_boy"):  b["icon_custom_emoji_id"] = get_meta("icon_boy")
+    return g, b
+
+_g, _b = _kb_gb()
+MAIN_KB = {"keyboard": [[_g, _b],
                         [{"text": BTN_NEXT}, {"text": BTN_STOP}],
                         [{"text": BTN_PROF}, {"text": BTN_PREM}],
                         [{"text": BTN_SHARE}]], "resize_keyboard": True}
+
+def refit_main_kb():
+    _g, _b = _kb_gb()
+    MAIN_KB["keyboard"][0][0] = _g
+    MAIN_KB["keyboard"][0][1] = _b
 def cb_kb(rows): return {"inline_keyboard": rows}
 def back_kb(): return cb_kb([[{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
 
@@ -604,6 +617,19 @@ def cmd_toggle(uid, force=None):
     else:
         send(uid, "🛠 <b>Bot PAUSED.</b>\nUsers now get a maintenance notice. You can still use all commands.\n\nSend /toggle to resume.")
 
+def cmd_seticon(uid, arg):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    parts = (arg or "").split()
+    if len(parts) != 2 or parts[0] not in ("girl", "boy"):
+        send(uid, "Usage: <code>/seticon girl &lt;custom_emoji_id&gt;</code>\n"
+                  "First send a Telegram <b>Premium custom emoji</b> to the bot — it replies with its id.")
+        return
+    set_meta(f"icon_{parts[0]}", parts[1].strip())
+    refit_main_kb()
+    send(uid, f"✅ Button icon set for <b>{parts[0]}</b>.\nSend /start to refresh your keyboard.\n\n"
+              "<i>Requires Telegram Premium on your account, otherwise the icon is ignored.</i>")
+
 def cmd_del(uid, reply_to=None):
     if not reply_to:
         send(uid, "↩️ Reply to one of your messages with /del to delete it for both sides."); return
@@ -733,6 +759,8 @@ def handle(msg):
         if cmd in ("toggle", "pause", "resume"):
             cmd_toggle(uid, force=(False if cmd == "pause" else True if cmd == "resume" else None))
             return
+        if cmd == "seticon":
+            cmd_seticon(uid, " ".join(args)); return
 
         # ---- everyone ----
         simple = {
