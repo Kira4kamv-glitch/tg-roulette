@@ -22,6 +22,7 @@ DB_PATH     = os.path.expanduser("~/.config/tg-roulette/bot.db")
 
 DEFAULT_CFG = {"token": "PUT_BOT_TOKEN_HERE", "admin_id": 0, "upi_qr": "", "upi_id": "",
                "free_searches_per_day": 20, "invite_reward": 5,
+               "invites_for_premium": 5, "premium_invite_days": 7,
                "premium_price": 99, "premium_days": 30}
 
 def load_config():
@@ -230,7 +231,9 @@ def pair(a, b):
         send(x, f"🎉 <b>Partner found</b> | {tier}\n\n"
                 "/next — skip to a new partner\n"
                 "/stop — end the dialogue\n"
-                "/link — share your telegram profile", MAIN_KB)
+                "/link — share your telegram profile\n"
+                "/profile — complete your profile and max your chance to connect with opposite gender\n"
+                "/invite — invite 5 people to get premium for free", MAIN_KB)
 
 # ---------------------------------------------------------------- keyboards
 BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM, BTN_SHARE = \
@@ -361,7 +364,9 @@ def invite_text_kb(uid):
     txt = ("🎁 <b>Invite Friends</b>\n"
            "━━━━━━━━━━━━━━━\n\n"
            f"Each friend who joins = <b>+{CFG['invite_reward']} searches</b>\n"
-           f"👥 You've invited: <b>{r['invites']}</b>\n\n"
+           f"{CFG['invites_for_premium']} friends = <b>{CFG['premium_invite_days']} days Premium, free</b>\n"
+           f"👥 You've invited: <b>{r['invites']}</b>\n"
+           f"⭐ Next Premium: <b>{CFG['invites_for_premium'] - r['invites'] % CFG['invites_for_premium']} more invites</b>\n\n"
            "🔗 Your link:\n"
            f"<code>https://t.me/{get_meta('bot_username','')}?start=ref_{uid}</code>")
     return txt, cb_kb([[{"text": "📤 Share with friends", "url": share_url(uid)}],
@@ -382,6 +387,11 @@ def cmd_start(uid, payload=None):
             db.execute("UPDATE users SET invites=invites+1, searches=searches+? WHERE id=?",
                        (CFG["invite_reward"], inviter)); db.commit()
             send(inviter, f"🎁 Someone joined with your link! +{CFG['invite_reward']} searches.")
+            n = u(inviter)["invites"]
+            if n % CFG["invites_for_premium"] == 0:
+                grant_premium(inviter, CFG["premium_invite_days"])
+                send(inviter, f"⭐ <b>{CFG['invites_for_premium']} invites reached</b> — "
+                              f"{CFG['premium_invite_days']} days of <b>Premium</b> unlocked, free.")
     show_home(uid)
 
 def cmd_next(uid):
@@ -474,7 +484,8 @@ def share_url(uid):
 def cmd_share(uid):
     link = f"https://t.me/{get_meta('bot_username','')}?start=ref_{uid}"
     send(uid, "📤 <b>Share &amp; earn</b>\n\n"
-              f"Every friend who joins with your link = <b>+{CFG['invite_reward']} searches</b>.\n\n"
+              f"Every friend who joins with your link = <b>+{CFG['invite_reward']} searches</b>.\n"
+              f"{CFG['invites_for_premium']} friends = <b>{CFG['premium_invite_days']} days Premium, free</b>.\n\n"
               f"Your link (tap to copy):\n<code>{link}</code>\n\n"
               "Tap below to share it 👇",
          cb_kb([[{"text": "📤 Share with friends", "url": share_url(uid)}]]))
