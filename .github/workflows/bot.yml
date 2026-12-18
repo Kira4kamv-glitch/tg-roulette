@@ -42,7 +42,7 @@ jobs:
             "upi_qr": "",
             "free_searches_per_day": 20,
             "invite_reward": 5,
-            "premium_price": 99,
+            "premium_price": 499,
             "premium_days": 30,
           }
           json.dump(cfg, open(os.path.expanduser("~/.config/tg-roulette/config.json"), "w"), indent=2)

@@ -23,7 +23,7 @@ DB_PATH     = os.path.expanduser("~/.config/tg-roulette/bot.db")
 DEFAULT_CFG = {"token": "PUT_BOT_TOKEN_HERE", "admin_id": 0, "upi_qr": "", "upi_id": "",
                "free_searches_per_day": 20, "invite_reward": 5,
                "invites_for_premium": 5, "premium_invite_days": 7,
-               "premium_price": 99, "premium_days": 30}
+               "premium_price": 499, "premium_days": 30}
 
 def load_config():
     os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
