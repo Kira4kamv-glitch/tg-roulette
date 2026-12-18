@@ -1595,13 +1595,18 @@ def handle_cb(cb):
 SETTINGS_VER = "5"
 
 def apply_settings():
-    """Apply bot profile/commands in the background; never blocks polling."""
+    """Apply bot profile/commands in the background; never blocks polling.
+    Each item is versioned separately so unchanged settings are never re-sent
+    (re-sending setMyName etc. repeatedly triggers Telegram 429 rate limits)."""
+    def item(key, fn):
+        if get_meta(f"set_{key}") == SETTINGS_VER: return True
+        ok = bool(fn())
+        if ok: set_meta(f"set_{key}", SETTINGS_VER)
+        log(f"settings: {key} {'ok' if ok else 'FAILED (will retry next start)'}")
+        return ok
     try:
-        if get_meta("settings_ver") == SETTINGS_VER:
-            log("settings: up to date, skipping"); return
-        ok = True
-        ok &= bool(api("setMyName", name="Find Someone Special — Random Chat"))
-        ok &= bool(api("setMyDescription",
+        item("name", lambda: api("setMyName", name="Find Someone Special — Random Chat"))
+        item("desc", lambda: api("setMyDescription",
             description="✨ Real people. Random chats. Zero names.\n\n"
                         "Find Someone Special connects you 1-on-1 with a random stranger in seconds — completely anonymous.\n\n"
                         "💬 What you can do\n"
@@ -1612,9 +1617,9 @@ def apply_settings():
                         "🔒 No names · no usernames · no photos · no history\n"
                         "🛡 You stay anonymous unless you tap /link\n\n"
                         "👉 Tap Start and say hi to someone new."))
-        ok &= bool(api("setMyShortDescription",
+        item("short", lambda: api("setMyShortDescription",
             short_description="anonymous random chat ✨ real people, zero names — find a girl ❤️ or a boy 😏 tap start 💬"))
-        ok &= bool(api("setMyCommands", commands=[
+        item("cmds", lambda: api("setMyCommands", commands=[
             {"command": "next", "description": "🔍 Find a new partner"},
             {"command": "stop", "description": "🛑 End the current chat"},
             {"command": "link", "description": "🔗 Share your Telegram profile"},
@@ -1629,11 +1634,8 @@ def apply_settings():
             {"command": "blocklist", "description": "🚫 See all blocked users"},
             {"command": "del", "description": "🗑 Delete your own message for both sides"},
         ]))
-        ok &= bool(api("setChatMenuButton", menu_button={"type": "commands"}))
-        if ok:
-            set_meta("settings_ver", SETTINGS_VER); log("settings: applied ok")
-        else:
-            log("settings: partially failed (will retry next restart)")
+        item("menu", lambda: api("setChatMenuButton", menu_button={"type": "commands"}))
+        log("settings: done")
     except Exception:
         traceback.print_exc()
 
