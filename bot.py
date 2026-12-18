@@ -1003,18 +1003,18 @@ def main():
     set_meta("bot_username", me.get("username", ""))
     api("setMyName", name="Find Someone Special — Random Chat")
     api("setMyDescription",
-        description="💬 Find Someone Special — anonymous random chat with strangers.\n"
-                    "No names, no @usernames, no photos. Just real 1-on-1 chats.\n\n"
-                    "✨ What you can do:\n"
-                    "• /start — find a partner in seconds\n"
-                    "• /next — skip · /stop — end the chat\n"
-                    "• /profile — complete your profile for better matches\n"
-                    "• ❤️ Find Girl / 😏 Find Boy — choose who you meet (Premium)\n\n"
-                    "🎁 Invite 5 friends → 7 days of Premium free\n"
-                    "⭐ Premium ₹499/30d — unlimited searches, gender filter, priority\n\n"
-                    "🔒 Private & safe — identity stays hidden. /rules for safety")
+        description="✨ Real people. Random chats. Zero names.\n\n"
+                    "Find Someone Special connects you 1-on-1 with a random stranger in seconds — completely anonymous.\n\n"
+                    "💬 What you can do\n"
+                    "• /start — jump into a random chat\n"
+                    "• ❤️ Find Girl · 😏 Find Boy — choose who you meet (Premium)\n"
+                    "• /profile — level up your matches\n"
+                    "• /invite — 5 friends = 7 days Premium, free\n\n"
+                    "🔒 No names · no usernames · no photos · no history\n"
+                    "🛡 You stay anonymous unless you tap /link\n\n"
+                    "👉 Tap Start and say hi to someone new.")
     api("setMyShortDescription",
-        short_description="Anonymous random chat with strangers — talk to a girl or boy, make friends. No names, no photos. 💬")
+        short_description="Anonymous random chat with real strangers 💬✨ No names, no photos — just vibes. Find a girl or boy 💘")
     api("setMyCommands", commands=[
         {"command": "next", "description": "🔍 Find a new partner"},
         {"command": "stop", "description": "🛑 End the current chat"},
