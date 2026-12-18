@@ -170,17 +170,30 @@ def handle_channel_post(msg):
         send(ADMIN, f"📢 <b>Announcement channel connected</b>\n\n"
                     f"Name: <b>{html.escape(title)}</b>\n"
                     f"ID: <code>{cid}</code>\n\n"
-                    "From now on, <b>anything you post in this channel</b> is sent "
-                    "automatically to every bot user's DM 📣\n\n"
+                    "From now on, <b>every post you make in this channel</b> arrives in this DM as a "
+                    "<b>preview</b> — nothing goes to users until you tap "
+                    "👁 <b>Test on me</b> or 📤 <b>Send to all</b>.\n\n"
                     "<i>This connecting post was not broadcast.</i>")
         return
     if (msg.get("from") or {}).get("is_bot"): return     # ignore the bot's own posts
     if not announce_enabled():
-        send(ADMIN, "📴 Channel post <b>not broadcast</b> — announcements are <b>OFF</b>.\n"
-                    "Use <code>/announce on</code> to enable.")
+        send(ADMIN, "📴 Channel post captured — announcements are <b>OFF</b>, so <b>nothing was sent</b>.\n"
+                    "Use <code>/announce on</code>, then repost (or check /channel).")
         return
-    n = broadcast_copy(cid, msg["message_id"])
-    send(ADMIN, f"📣 Broadcasting your channel post to <b>{n}</b> users…")
+    tok = str(int(time.time() * 1000))[-9:]
+    set_meta(f"cp_{tok}", f"{cid}:{msg['message_id']}")
+    n = len(_bc_recipients())
+    kb = cb_kb([[{"text": "👁 Test on me", "callback_data": f"cptest:{tok}"},
+                 {"text": f"📤 Send to all ({n})", "callback_data": f"cpall:{tok}"}],
+                [{"text": "❌ Cancel", "callback_data": f"cpcancel:{tok}"}]])
+    # show the exact post in admin DM with the buttons (copyMessage supports reply_markup)
+    r = api("copyMessage", chat_id=ADMIN, from_chat_id=cid, message_id=msg["message_id"], reply_markup=kb)
+    if not r:
+        send(ADMIN, "📢 <b>New channel post</b>\n\nChoose what to do:", kb)
+    send(ADMIN, "👆 <b>Channel post preview — NOT sent to users yet.</b>\n\n"
+                "👁 <b>Test on me</b> — see how it arrives, only you get it\n"
+                "📤 <b>Send to all</b> — broadcast this post to every user's DM\n"
+                "❌ <b>Cancel</b> — discard it")
 
 
 def send_photo(chat, path, caption=None):
@@ -1199,9 +1212,9 @@ def cmd_announce(uid, arg):
         elif low == "off": set_meta("announce_enabled", "0")
         st = "ON" if announce_enabled() else "OFF"
         send(uid, f"📣 <b>Announcements: {st}</b>\n\n"
-                  "<code>/announce on</code> · <code>/announce off</code> — toggle broadcasts\n"
-                  "<code>/announce &lt;text&gt;</code> — shows a <b>preview</b>, then tap ✅ Send to broadcast to all users\n\n"
-                  "💡 When ON, any post you make in your channel is auto-sent to every user's DM.\n"
+                  "<code>/announce on</code> · <code>/announce off</code> — toggle broadcasts (sends nothing)\n"
+                  "<code>/announce &lt;text&gt;</code> — shows a <b>preview</b> with 👁 Test on me / 📤 Send to all / ❌ Cancel\n\n"
+                  "📢 Post in your channel → the post comes here for preview first; nothing goes to users until you tap 📤 Send to all.\n"
                   "See /channel for channel status.")
         return
     if not announce_enabled():
@@ -1212,8 +1225,9 @@ def cmd_announce(uid, arg):
     send(uid, f"📣 <b>Preview — not sent yet</b>\n"
               f"━━━━━━━━━━━━━━━\n\n{arg}\n\n"
               f"━━━━━━━━━━━━━━━\n👥 Will be sent to <b>{n}</b> users.",
-         cb_kb([[{"text": f"✅ Send to {n} users", "callback_data": f"annsend:{tok}"},
-                 {"text": "❌ Cancel", "callback_data": f"anncancel:{tok}"}]]))
+         cb_kb([[{"text": "👁 Test on me", "callback_data": f"anntest:{tok}"},
+                 {"text": f"📤 Send to all ({n})", "callback_data": f"annsend:{tok}"}],
+                [{"text": "❌ Cancel", "callback_data": f"anncancel:{tok}"}]]))
 
 def cmd_channel(uid):
     if uid != ADMIN:
@@ -1230,7 +1244,7 @@ def cmd_channel(uid):
               f"Name: <b>{html.escape(get_meta('channel_title','channel'))}</b>\n"
               f"ID: <code>{ch}</code>\n"
               f"Announcements: <b>{'ON' if announce_enabled() else 'OFF'}</b> (<code>/announce on|off</code>)\n"
-              f"Auto-broadcast: <b>any post you make there → all bot users' DMs</b>")
+              f"Channel posts: <b>preview here first → 👁 Test on me / 📤 Send to all / ❌ Cancel</b>")
 
 def cmd_seticon(uid, arg):
     if uid != ADMIN:
@@ -1506,14 +1520,34 @@ def handle_cb(cb):
         cmd_pending(uid, mid)   # refresh the inbox
         return
 
-    # ---- announcement confirm / cancel (admin only) ----
-    if data.startswith("annsend:") or data.startswith("anncancel:"):
+    # ---- announcement preview actions (admin only) ----
+    if data.startswith(("annsend:", "anncancel:", "anntest:", "annall:", "cpall:", "cpcancel:", "cptest:")):
         if uid != ADMIN: return
-        tok = data.split(":", 1)[1]
+        kind, tok = data.split(":", 1)
+        if kind in ("cpall", "cpcancel", "cptest"):
+            key = f"cp_{tok}"; val = get_meta(key)
+            if kind == "cptest":
+                if not val:
+                    answer_cb(cb["id"], "Expired"); return
+                cid, cmid = val.rsplit(":", 1)
+                api("copyMessage", chat_id=ADMIN, from_chat_id=int(cid), message_id=int(cmid))
+                answer_cb(cb["id"], "Sent to you only (test)"); return
+            db.execute("DELETE FROM meta WHERE key=?", (key,)); db.commit()
+            if not val or not announce_enabled():
+                answer_cb(cb["id"], "Expired / announcements OFF"); return
+            cid, cmid = val.rsplit(":", 1)
+            if kind == "cpcancel":
+                edit(uid, mid, "📢 Channel post <b>cancelled</b> — nothing was sent."); return
+            n = broadcast_copy(int(cid), int(cmid))
+            edit(uid, mid, f"📣 <b>Channel post</b> — sending to <b>{n}</b> users…"); return
         key = f"annpend_{tok}"
         txt = get_meta(key)
+        if kind == "anntest":
+            if not txt:
+                answer_cb(cb["id"], "Expired"); return
+            send(ADMIN, txt); answer_cb(cb["id"], "Sent to you only (test)"); return
         db.execute("DELETE FROM meta WHERE key=?", (key,)); db.commit()
-        if data.startswith("anncancel:"):
+        if kind == "anncancel":
             edit(uid, mid, "📣 Announcement <b>cancelled</b> — nothing was sent."); return
         if not txt:
             edit(uid, mid, "⌛ This preview has expired — run /announce again."); return
