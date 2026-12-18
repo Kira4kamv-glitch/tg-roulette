@@ -93,6 +93,31 @@ def edit(chat, mid, text, kb=None):
 
 def answer_cb(cid, text=""): return api("answerCallbackQuery", callback_query_id=cid, text=text)
 
+# ---------------------------------------------------------------- channel
+def announce(text, kb=None):
+    """Post to the announcement channel (if connected). Returns True on success."""
+    ch = get_meta("channel_id")
+    if not ch: return False
+    p = {"chat_id": ch, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    if kb: p["reply_markup"] = kb
+    return bool(api("sendMessage", **p))
+
+def handle_channel_post(msg):
+    """First post in a channel the bot administers connects it automatically."""
+    ch = msg.get("chat") or {}
+    cid = ch.get("id")
+    if not cid: return
+    title = ch.get("title") or "channel"
+    old = get_meta("channel_id")
+    set_meta("channel_id", str(cid)); set_meta("channel_title", title)
+    if str(old) != str(cid):
+        send(ADMIN, f"📢 <b>Announcement channel connected</b>\n\n"
+                    f"Name: <b>{html.escape(title)}</b>\n"
+                    f"ID: <code>{cid}</code>\n\n"
+                    "Announcements will post here.\n"
+                    "<i>Use /announce on|off to toggle new-user posts, /channel for status.</i>")
+
+
 def send_photo(chat, path, caption=None):
     """sendPhoto needs multipart/form-data (api() posts JSON, which can't carry a file)."""
     for _ in range(3):
@@ -130,6 +155,12 @@ def ensure_user(tg):
             nm = tg.get("first_name") or tg.get("username") or "someone"
             send(ADMIN, f"🆕 <b>New user joined!</b>\n👤 {html.escape(str(nm))}\n"
                         f"🆔 <code>{uid}</code>\n👥 Total members: <b>{total}</b>")
+            if get_meta("announce_joins", "on") != "off":
+                announce("👋 <b>A new member just joined Find Someone Special.</b>\n"
+                         "━━━━━━━━━━━━━━━\n\n"
+                         f"👥 Members: <b>{total}</b>\n\n"
+                         "💬 Start chatting anonymously:\n"
+                         "👉 https://t.me/Findsomeone_bot")
     return u(uid)
 
 def touch(uid):
@@ -631,6 +662,42 @@ def cmd_toggle(uid, force=None):
     else:
         send(uid, "🛠 <b>Bot PAUSED.</b>\nUsers now get a maintenance notice. You can still use all commands.\n\nSend /toggle to resume.")
 
+def cmd_announce(uid, arg):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    arg = (arg or "").strip()
+    if arg.lower() in ("on", "off"):
+        set_meta("announce_joins", arg.lower())
+        send(uid, f"✅ New-user channel posts: <b>{arg.lower()}</b>")
+        return
+    if not arg:
+        send(uid, "Usage:\n<code>/announce &lt;text&gt;</code> — post to the channel\n"
+                  "<code>/announce on|off</code> — toggle new-user posts\n\nSee /channel for status.")
+        return
+    if not get_meta("channel_id"):
+        send(uid, "⚠️ No channel connected yet.\n\n"
+                  "1. Add @Findsomeone_bot as <b>admin</b> (Post messages) in your channel\n"
+                  "2. Post anything in the channel — the bot connects it automatically")
+        return
+    ok = announce(arg)
+    send(uid, "✅ Posted to the channel." if ok else "❌ Could not post — check the bot is still admin.")
+
+def cmd_channel(uid):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    ch = get_meta("channel_id")
+    if not ch:
+        send(uid, "📢 <b>Announcement channel</b>\n\n❌ Status: <b>Not connected</b>\n\n"
+                  "1. Channel → Administrators → Add Admin → <b>@Findsomeone_bot</b>\n"
+                  "2. Allow <b>Post messages</b>\n"
+                  "3. Post anything in the channel → connected automatically")
+        return
+    send(uid, f"📢 <b>Announcement channel</b>\n\n"
+              f"✅ Status: <b>Connected</b>\n"
+              f"Name: <b>{html.escape(get_meta('channel_title','channel'))}</b>\n"
+              f"ID: <code>{ch}</code>\n"
+              f"New-user posts: <b>{get_meta('announce_joins','on')}</b>")
+
 def cmd_seticon(uid, arg):
     if uid != ADMIN:
         send(uid, "⛔ This command is for the admin only."); return
@@ -761,6 +828,10 @@ def handle(msg):
             return
         if cmd == "seticon":
             cmd_seticon(uid, " ".join(args)); return
+        if cmd == "announce":
+            cmd_announce(uid, " ".join(args)); return
+        if cmd == "channel":
+            cmd_channel(uid); return
 
         # ---- everyone ----
         simple = {
@@ -932,6 +1003,7 @@ def main():
                     offset = x["update_id"] + 1
                     try:
                         if "message" in x: handle(x["message"])
+                        elif "channel_post" in x: handle_channel_post(x["channel_post"])
                         elif "callback_query" in x: handle_cb(x["callback_query"])
                     except Exception:
                         traceback.print_exc()
