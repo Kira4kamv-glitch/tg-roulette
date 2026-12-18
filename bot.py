@@ -1001,11 +1001,20 @@ def main():
     me = api("getMe")
     if not me: print("!! invalid token / no internet"); return
     set_meta("bot_username", me.get("username", ""))
+    api("setMyName", name="Find Someone Special — Random Chat")
     api("setMyDescription",
-        description="👋 Chat 1-on-1 with random strangers — completely anonymous.\n"
-                    "No names, no @usernames, no history. Tap START to find someone special!\n\n"
-                    "• Next — find a new partner\n• Stop — end the chat\n• Premium — gender filter & more")
-    api("setMyShortDescription", short_description="Anonymous random stranger chat — talk to someone special, 1-on-1.")
+        description="💬 Find Someone Special — anonymous random chat with strangers.\n"
+                    "No names, no @usernames, no photos. Just real 1-on-1 chats.\n\n"
+                    "✨ What you can do:\n"
+                    "• /start — find a partner in seconds\n"
+                    "• /next — skip · /stop — end the chat\n"
+                    "• /profile — complete your profile for better matches\n"
+                    "• ❤️ Find Girl / 😏 Find Boy — choose who you meet (Premium)\n\n"
+                    "🎁 Invite 5 friends → 7 days of Premium free\n"
+                    "⭐ Premium ₹499/30d — unlimited searches, gender filter, priority\n\n"
+                    "🔒 Private & safe — identity stays hidden. /rules for safety")
+    api("setMyShortDescription",
+        short_description="Anonymous random chat with strangers — talk to a girl or boy, make friends. No names, no photos. 💬")
     api("setMyCommands", commands=[
         {"command": "next", "description": "🔍 Find a new partner"},
         {"command": "stop", "description": "🛑 End the current chat"},
@@ -1013,9 +1022,9 @@ def main():
         {"command": "rules", "description": "📜 Read the chat rules"},
         {"command": "media", "description": "🎛 Choose which media you receive"},
         {"command": "profile", "description": "👤 View or edit your profile"},
-        {"command": "premium", "description": "⭐ Get PREMIUM access"},
-        {"command": "invite", "description": "🎁 Invite friends and earn searches"},
-        {"command": "share", "description": "📤 Share the bot & earn searches"},
+        {"command": "premium", "description": "⭐ Premium — gender filter & unlimited searches"},
+        {"command": "invite", "description": "🎁 Invite 5 friends → 7 days Premium free"},
+        {"command": "share", "description": "📤 Share the bot with friends"},
         {"command": "blocklist", "description": "🚫 See all blocked users"},
         {"command": "del", "description": "🗑 Delete your own message for both sides"},
     ])
