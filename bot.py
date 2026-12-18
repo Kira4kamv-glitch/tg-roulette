@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS referrals(invitee INTEGER PRIMARY KEY, inviter INTEGE
 CREATE TABLE IF NOT EXISTS msgmap(mid INTEGER PRIMARY KEY, owner INTEGER, partner INTEGER, pmsg INTEGER, ts INTEGER);
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
   method TEXT, ref TEXT, amount INTEGER, status TEXT DEFAULT 'pending', ts INTEGER);
+CREATE TABLE IF NOT EXISTS revokes(user_id INTEGER, reason TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """)
 db.commit()
@@ -603,7 +604,8 @@ def cmd_stats(uid, mid=None):
            "━━━━━━━━━━━━━━━\n"
            f"<i>{time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}</i>")
     kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": "stats:refresh"},
-                 {"text": f"⏳ Pending ({pending})", "callback_data": "pending:open"}]])
+                 {"text": f"⏳ Pending ({pending})", "callback_data": "pending:open"}],
+                [{"text": f"⭐ Premium users ({prem})", "callback_data": "plist:0"}]])
     edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
 def free_premium_users():
     now = int(time.time())
@@ -652,6 +654,115 @@ def do_revoke_free(uid, mid=None):
     t = (f"✅ <b>Done.</b>\nRevoked Premium from <b>{n}</b> account(s) "
          f"and sent them the notice.")
     edit(uid, mid, t, back_kb()) if mid else send(uid, t)
+
+# ---- premium subscribers panel ----
+PREMIUM_PAGE = 6
+
+REVOKE_MSG = {
+ "rules":   "⛔ <b>Premium removed</b>\n\nYour Premium access was removed after a rules violation.\n"
+            "You can still use the bot for free — /rules",
+ "payment": "⛔ <b>Premium removed</b>\n\nYour Premium access was removed because the payment could not be verified.\n"
+            "If you think this is a mistake, contact the admin.",
+ "abuse":   "⛔ <b>Premium removed</b>\n\nYour Premium access was removed due to misuse of the service.\n"
+            "You can still use the bot for free.",
+ "none":    "ℹ️ <b>Premium removed</b>\n\nYour Premium access was removed by the admin.\n"
+            "You can still use the bot for free.",
+}
+
+def premium_rows():
+    return db.execute("SELECT * FROM users WHERE premium_until > ? ORDER BY premium_until DESC",
+                      (int(time.time()),)).fetchall()
+
+def _paid_badge(uid):
+    r = db.execute("SELECT 1 FROM payments WHERE user_id=? AND status='approved' LIMIT 1", (uid,)).fetchone()
+    return "💳" if r else "🎁"
+
+def cmd_premiums(uid, mid=None, page=0):
+    """Admin: list every active Premium user, with view + revoke buttons."""
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    rows = premium_rows()
+    if not rows:
+        t = "⭐ <b>Premium users</b>\n\nNo active Premium subscribers right now."
+        edit(uid, mid, t, back_kb()) if mid else send(uid, t, back_kb()); return
+    pages = max(1, (len(rows) + PREMIUM_PAGE - 1) // PREMIUM_PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = rows[page * PREMIUM_PAGE:(page + 1) * PREMIUM_PAGE]
+    lines = [f"⭐ <b>PREMIUM USERS — {len(rows)}</b>", "━━━━━━━━━━━━━━━"]
+    kb = []
+    now = time.time()
+    for r in chunk:
+        days = max(0, int((r["premium_until"] - now) // 86400))
+        seen = time.strftime("%d %b", time.localtime(r["last_seen"])) if r["last_seen"] else "—"
+        nm = html.escape(r["nickname"] or "Stranger")
+        lines.append(f"{_paid_badge(r['id'])} <b>{nm}</b> · <code>{r['id']}</code>\n"
+                     f"      ⏳ {days}d left · 👁 seen {seen}")
+        kb.append([{"text": f"👁 {nm}", "callback_data": f"pv:{r['id']}"},
+                   {"text": "⛔ Revoke", "callback_data": f"rv:{r['id']}"}])
+    nav = []
+    if page > 0: nav.append({"text": "⬅️", "callback_data": f"plist:{page-1}"})
+    nav.append({"text": f"{page+1}/{pages}", "callback_data": f"plist:{page}"})
+    if page < pages - 1: nav.append({"text": "➡️", "callback_data": f"plist:{page+1}"})
+    kb.append(nav)
+    kb.append([{"text": "🔄 Refresh", "callback_data": f"plist:{page}"},
+               {"text": "⬅️ Back", "callback_data": "menu:home"}])
+    lines.append("\n<i>💳 paid · 🎁 granted by hand</i>")
+    txt = "\n".join(lines)
+    edit(uid, mid, txt, cb_kb(kb)) if mid else send(uid, txt, cb_kb(kb))
+
+def premium_view(uid, target, mid=None):
+    if uid != ADMIN: return
+    r = u(target)
+    if not r:
+        send(uid, "❌ User not found."); return
+    now = int(time.time())
+    until = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["premium_until"])) if r["premium_until"] else "—"
+    days = max(0, int((r["premium_until"] - now) // 86400))
+    paid = db.execute("SELECT COUNT(*), COALESCE(SUM(amount),0) FROM payments "
+                      "WHERE user_id=? AND status='approved'", (target,)).fetchone()
+    last = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last_seen"])) if r["last_seen"] else "—"
+    joined = time.strftime("%Y-%m-%d", time.localtime(r["created"])) if r["created"] else "—"
+    g = {"m": "♂ male", "f": "♀ female", "o": "other"}.get(r["gender"], "—")
+    txt = (f"👤 <b>{html.escape(r['nickname'] or 'Stranger')}</b>\n"
+           "━━━━━━━━━━━━━━━\n"
+           f"🆔 <code>{target}</code>\n"
+           f"⚧ {g} · 🎂 {r['age'] or '—'}\n"
+           f"📝 <i>{html.escape(r['about'] or '—')}</i>\n\n"
+           f"⭐ Premium until: <b>{until}</b> ({days}d left)\n"
+           f"💳 Approved payments: <b>{paid[0]}</b> · ₹{paid[1]}\n"
+           f"🎁 Invites: <b>{r['invites']}</b> · 🔎 Searches: <b>{r['searches']}</b>\n"
+           f"🕒 Last seen: {last}\n"
+           f"📅 Joined: {joined}\n"
+           f"🛡 Status: {'banned' if r['banned'] else 'active'}")
+    kb = cb_kb([[{"text": "⛔ Revoke Premium", "callback_data": f"rv:{target}"}],
+                [{"text": "⬅️ Back to list", "callback_data": "plist:0"}]])
+    edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
+
+def premium_revoke_ask(uid, target, mid=None):
+    if uid != ADMIN: return
+    r = u(target)
+    if not r:
+        send(uid, "❌ User not found."); return
+    nm = html.escape(r["nickname"] or "Stranger")
+    txt = (f"⛔ <b>Revoke Premium</b>\n\n"
+           f"👤 <b>{nm}</b> · <code>{target}</code>\n\n"
+           "Pick a reason — the user gets a notice with it:")
+    kb = cb_kb([[{"text": "🚫 Rules violation", "callback_data": f"rvok:{target}:rules"}],
+                [{"text": "💳 Payment issue", "callback_data": f"rvok:{target}:payment"}],
+                [{"text": "⚠️ Misuse", "callback_data": f"rvok:{target}:abuse"}],
+                [{"text": "🗑 No reason", "callback_data": f"rvok:{target}:none"}],
+                [{"text": "⬅️ Cancel", "callback_data": "plist:0"}]])
+    edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
+
+def do_revoke_premium(uid, target, reason, mid=None):
+    if uid != ADMIN: return
+    db.execute("UPDATE users SET premium_until=0 WHERE id=?", (target,))
+    db.execute("INSERT INTO revokes(user_id,reason,ts) VALUES(?,?,?)",
+               (target, reason, int(time.time())))
+    db.commit()
+    send(target, REVOKE_MSG.get(reason, REVOKE_MSG["none"]))
+    send(uid, f"✅ Premium revoked for <code>{target}</code> ({reason}) — user notified.")
+    cmd_premiums(uid, mid)
 
 # ---- pending payments inbox ----
 def pending_payments():
@@ -854,6 +965,11 @@ def handle(msg):
             cmd_freeloaders(uid); return
         if cmd in ("pending", "payments"):
             cmd_pending(uid); return
+        if cmd in ("premiums", "subs", "pusers", "plist"):
+            arg0 = args[0] if args else ""
+            if arg0.isdigit() and u(int(arg0)): premium_view(uid, int(arg0))
+            else: cmd_premiums(uid)
+            return
         if cmd in ("toggle", "pause", "resume"):
             cmd_toggle(uid, force=(False if cmd == "pause" else True if cmd == "resume" else None))
             return
@@ -918,6 +1034,26 @@ def handle_cb(cb):
     if data in ("pending:open", "pending:refresh"): cmd_pending(uid, mid); return
     if data == "revokefree:yes":
         do_revoke_free(uid, mid); return
+
+    # ---- premium subscribers panel ----
+    if data.startswith("plist:"):
+        try: p = int(data.split(":", 1)[1])
+        except Exception: p = 0
+        cmd_premiums(uid, mid, p); return
+    if data.startswith("pv:"):
+        try: premium_view(uid, int(data.split(":", 1)[1]), mid)
+        except Exception: pass
+        return
+    if data.startswith("rvok:"):
+        try:
+            _, t, rs = data.split(":", 2)
+            do_revoke_premium(uid, int(t), rs, mid)
+        except Exception: pass
+        return
+    if data.startswith("rv:"):
+        try: premium_revoke_ask(uid, int(data.split(":", 1)[1]), mid)
+        except Exception: pass
+        return
     if data == "menu:home": show_home(uid, mid); return
     if data == "menu:rules": edit(uid, mid, RULES, back_kb()); return
     if data == "menu:how": edit(uid, mid, HOW, back_kb()); return
