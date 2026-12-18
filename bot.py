@@ -102,20 +102,62 @@ def announce(text, kb=None):
     if kb: p["reply_markup"] = kb
     return bool(api("sendMessage", **p))
 
+def _bc_recipients():
+    rows = db.execute("SELECT id FROM users WHERE banned=0").fetchall()
+    return [r["id"] for r in rows if r["id"] != ADMIN]
+
+def _bc_report(ok, total):
+    send(ADMIN, f"📣 <b>Broadcast complete</b>\n\n"
+                f"✅ Delivered: <b>{ok}</b>\n"
+                f"⚠️ Failed (blocked bot): <b>{total - ok}</b>\n"
+                f"👥 Recipients: <b>{total}</b>")
+
+def broadcast_text(text):
+    """DM a text announcement to every bot user (no opt-out). Returns recipient count."""
+    ids = _bc_recipients()
+    def run():
+        ok = 0
+        for u_id in ids:
+            r = api("sendMessage", chat_id=u_id, text=text, parse_mode="HTML", disable_web_page_preview=True)
+            if r is None:
+                r = api("sendMessage", chat_id=u_id, text=text, disable_web_page_preview=True)
+            ok += bool(r); time.sleep(0.05)
+        _bc_report(ok, len(ids))
+    threading.Thread(target=run, daemon=True).start()
+    return len(ids)
+
+def broadcast_copy(channel_id, message_id):
+    """Copy a channel post (any media type) to every bot user's DM."""
+    ids = _bc_recipients()
+    def run():
+        ok = 0
+        for u_id in ids:
+            r = api("copyMessage", chat_id=u_id, from_chat_id=channel_id, message_id=message_id)
+            ok += bool(r); time.sleep(0.05)
+        _bc_report(ok, len(ids))
+    threading.Thread(target=run, daemon=True).start()
+    return len(ids)
+
 def handle_channel_post(msg):
-    """First post in a channel the bot administers connects it automatically."""
+    """First post connects the channel (not broadcast). Every later post by you
+    is auto-sent to all bot users' DMs."""
     ch = msg.get("chat") or {}
     cid = ch.get("id")
     if not cid: return
     title = ch.get("title") or "channel"
     old = get_meta("channel_id")
-    set_meta("channel_id", str(cid)); set_meta("channel_title", title)
     if str(old) != str(cid):
+        set_meta("channel_id", str(cid)); set_meta("channel_title", title)
         send(ADMIN, f"📢 <b>Announcement channel connected</b>\n\n"
                     f"Name: <b>{html.escape(title)}</b>\n"
                     f"ID: <code>{cid}</code>\n\n"
-                    "Announcements will post here.\n"
-                    "<i>Use /announce on|off to toggle new-user posts, /channel for status.</i>")
+                    "From now on, <b>anything you post in this channel</b> is sent "
+                    "automatically to every bot user's DM 📣\n\n"
+                    "<i>This connecting post was not broadcast.</i>")
+        return
+    if (msg.get("from") or {}).get("is_bot"): return     # ignore the bot's own posts
+    n = broadcast_copy(cid, msg["message_id"])
+    send(ADMIN, f"📣 Broadcasting your channel post to <b>{n}</b> users…")
 
 
 def send_photo(chat, path, caption=None):
@@ -155,12 +197,6 @@ def ensure_user(tg):
             nm = tg.get("first_name") or tg.get("username") or "someone"
             send(ADMIN, f"🆕 <b>New user joined!</b>\n👤 {html.escape(str(nm))}\n"
                         f"🆔 <code>{uid}</code>\n👥 Total members: <b>{total}</b>")
-            if get_meta("announce_joins", "on") != "off":
-                announce("👋 <b>A new member just joined Find Someone Special.</b>\n"
-                         "━━━━━━━━━━━━━━━\n\n"
-                         f"👥 Members: <b>{total}</b>\n\n"
-                         "💬 Start chatting anonymously:\n"
-                         "👉 https://t.me/Findsomeone_bot")
     return u(uid)
 
 def touch(uid):
@@ -666,21 +702,16 @@ def cmd_announce(uid, arg):
     if uid != ADMIN:
         send(uid, "⛔ This command is for the admin only."); return
     arg = (arg or "").strip()
-    if arg.lower() in ("on", "off"):
-        set_meta("announce_joins", arg.lower())
-        send(uid, f"✅ New-user channel posts: <b>{arg.lower()}</b>")
-        return
     if not arg:
-        send(uid, "Usage:\n<code>/announce &lt;text&gt;</code> — post to the channel\n"
-                  "<code>/announce on|off</code> — toggle new-user posts\n\nSee /channel for status.")
+        send(uid, "📣 <b>Announce</b>\n\n"
+                  "<code>/announce &lt;text&gt;</code> — send a message to <b>all bot users</b>\n\n"
+                  "💡 Or just <b>post in your channel</b> — the bot auto-sends it to every user's DM.\n"
+                  "See /channel for status.")
         return
-    if not get_meta("channel_id"):
-        send(uid, "⚠️ No channel connected yet.\n\n"
-                  "1. Add @Findsomeone_bot as <b>admin</b> (Post messages) in your channel\n"
-                  "2. Post anything in the channel — the bot connects it automatically")
-        return
-    ok = announce(arg)
-    send(uid, "✅ Posted to the channel." if ok else "❌ Could not post — check the bot is still admin.")
+    n = broadcast_text(arg)
+    if get_meta("channel_id"):
+        announce(arg)      # also show it in the channel (bot post → not re-broadcast)
+    send(uid, f"📣 Sending to <b>{n}</b> users…")
 
 def cmd_channel(uid):
     if uid != ADMIN:
@@ -696,7 +727,7 @@ def cmd_channel(uid):
               f"✅ Status: <b>Connected</b>\n"
               f"Name: <b>{html.escape(get_meta('channel_title','channel'))}</b>\n"
               f"ID: <code>{ch}</code>\n"
-              f"New-user posts: <b>{get_meta('announce_joins','on')}</b>")
+              f"Auto-broadcast: <b>any post you make there → all bot users' DMs</b>")
 
 def cmd_seticon(uid, arg):
     if uid != ADMIN:
