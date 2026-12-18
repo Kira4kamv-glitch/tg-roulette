@@ -55,10 +55,12 @@ jobs:
         env:
           RUN_MINUTES: "340"
           SAVE_INTERVAL: "90"
+          PYTHONUNBUFFERED: "1"
           STATE_PAT: ${{ secrets.STATE_PAT }}
           STATE_REPO: ${{ secrets.STATE_REPO }}
           STATE_DIR: /tmp/tg-state
         run: |
+          curl -sS -m 15 -o /dev/null -w "telegram reachability: HTTP %{http_code} in %{time_total}s\n" https://api.telegram.org/ || echo "telegram probe failed (network)"
           python3 save_state.py loop &
           SAVER=$!
           python3 bot.py || true

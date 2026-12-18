@@ -13,9 +13,15 @@ Design:
 
 Config: ~/.config/tg-roulette/config.json   ->  run: python3 bot.py
 """
-import json, os, sqlite3, time, html, traceback, threading, random, re
+import json, os, sqlite3, time, html, traceback, threading, random, re, socket
 from urllib.parse import quote
 import requests
+
+# Never let a stuck DNS lookup / dead socket hang the whole process silently.
+socket.setdefaulttimeout(20)
+
+def log(*a):
+    print(*a, flush=True)
 
 CONFIG_PATH = os.path.expanduser("~/.config/tg-roulette/config.json")
 DB_PATH     = os.path.expanduser("~/.config/tg-roulette/bot.db")
@@ -1583,11 +1589,21 @@ def handle_cb(cb):
 
 # ---------------------------------------------------------------- loop
 def main():
+    log("startup: token", "ok" if TOKEN not in ("", "PUT_BOT_TOKEN_HERE") else "MISSING")
     if TOKEN in ("", "PUT_BOT_TOKEN_HERE"):
-        print("!! set your token in", CONFIG_PATH); return
-    me = api("getMe")
-    if not me: print("!! invalid token / no internet"); return
+        log("!! set your token in", CONFIG_PATH); return
+    log("startup: getMe ...")
+    me = None
+    for attempt in range(1, 6):
+        me = api("getMe")
+        if me: break
+        log(f"startup: getMe failed (attempt {attempt}/5), retrying in 5s")
+        time.sleep(5)
+    if not me:
+        log("!! invalid token / no internet — exiting"); return
+    log("startup: getMe ok as", me.get("username"))
     set_meta("bot_username", me.get("username", ""))
+    log("startup: applying bot settings ...")
     api("setMyName", name="Find Someone Special — Random Chat")
     api("setMyDescription",
         description="✨ Real people. Random chats. Zero names.\n\n"
@@ -1618,7 +1634,7 @@ def main():
         {"command": "del", "description": "🗑 Delete your own message for both sides"},
     ])
     api("setChatMenuButton", menu_button={"type": "commands"})
-    print(f"tg-roulette running as @{me.get('username')}  (admin_id={ADMIN})")
+    log(f"startup: settings applied. tg-roulette running as @{me.get('username')}  (admin_id={ADMIN})")
     offset = 0
     run_min = int(os.environ.get("RUN_MINUTES", "0") or 0)
     deadline = (time.time() + run_min * 60) if run_min else None
