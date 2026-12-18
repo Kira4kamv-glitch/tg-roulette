@@ -90,7 +90,11 @@ def api(method, **params):
             j = r.json()
             if j.get("ok"): return j["result"]
             if j.get("error_code") == 429:
-                time.sleep(j.get("parameters", {}).get("retry_after", 3)); continue
+                w = j.get("parameters", {}).get("retry_after", 3)
+                log(f"rate limited on {method}: retry_after={w}s")
+                time.sleep(min(w, 6)); continue
+            if method != "getUpdates":
+                log(f"api {method} error: {j.get('error_code')} {str(j.get('description',''))[:120]}")
             return None
         except Exception:
             time.sleep(1.5)
@@ -1588,6 +1592,51 @@ def handle_cb(cb):
         cmd_blocklist(uid); return
 
 # ---------------------------------------------------------------- loop
+SETTINGS_VER = "5"
+
+def apply_settings():
+    """Apply bot profile/commands in the background; never blocks polling."""
+    try:
+        if get_meta("settings_ver") == SETTINGS_VER:
+            log("settings: up to date, skipping"); return
+        ok = True
+        ok &= bool(api("setMyName", name="Find Someone Special — Random Chat"))
+        ok &= bool(api("setMyDescription",
+            description="✨ Real people. Random chats. Zero names.\n\n"
+                        "Find Someone Special connects you 1-on-1 with a random stranger in seconds — completely anonymous.\n\n"
+                        "💬 What you can do\n"
+                        "• /start — jump into a random chat\n"
+                        "• ❤️ Find Girl · 😏 Find Boy — choose who you meet (Premium)\n"
+                        "• /profile — level up your matches\n"
+                        "• /invite — 5 friends = 7 days Premium, free\n\n"
+                        "🔒 No names · no usernames · no photos · no history\n"
+                        "🛡 You stay anonymous unless you tap /link\n\n"
+                        "👉 Tap Start and say hi to someone new."))
+        ok &= bool(api("setMyShortDescription",
+            short_description="anonymous random chat ✨ real people, zero names — find a girl ❤️ or a boy 😏 tap start 💬"))
+        ok &= bool(api("setMyCommands", commands=[
+            {"command": "next", "description": "🔍 Find a new partner"},
+            {"command": "stop", "description": "🛑 End the current chat"},
+            {"command": "link", "description": "🔗 Share your Telegram profile"},
+            {"command": "rules", "description": "📜 Read the chat rules"},
+            {"command": "media", "description": "🎛 Choose which media you receive"},
+            {"command": "profile", "description": "👤 View or edit your profile"},
+            {"command": "premium", "description": "⭐ Premium — gender filter & unlimited searches"},
+            {"command": "invite", "description": "🎁 Invite 5 friends → 7 days Premium free"},
+            {"command": "daily", "description": "🔥 Daily reward — streak, coins & free Premium"},
+            {"command": "report", "description": "🚩 Report a user"},
+            {"command": "share", "description": "📤 Share the bot with friends"},
+            {"command": "blocklist", "description": "🚫 See all blocked users"},
+            {"command": "del", "description": "🗑 Delete your own message for both sides"},
+        ]))
+        ok &= bool(api("setChatMenuButton", menu_button={"type": "commands"}))
+        if ok:
+            set_meta("settings_ver", SETTINGS_VER); log("settings: applied ok")
+        else:
+            log("settings: partially failed (will retry next restart)")
+    except Exception:
+        traceback.print_exc()
+
 def main():
     log("startup: token", "ok" if TOKEN not in ("", "PUT_BOT_TOKEN_HERE") else "MISSING")
     if TOKEN in ("", "PUT_BOT_TOKEN_HERE"):
@@ -1603,38 +1652,9 @@ def main():
         log("!! invalid token / no internet — exiting"); return
     log("startup: getMe ok as", me.get("username"))
     set_meta("bot_username", me.get("username", ""))
-    log("startup: applying bot settings ...")
-    api("setMyName", name="Find Someone Special — Random Chat")
-    api("setMyDescription",
-        description="✨ Real people. Random chats. Zero names.\n\n"
-                    "Find Someone Special connects you 1-on-1 with a random stranger in seconds — completely anonymous.\n\n"
-                    "💬 What you can do\n"
-                    "• /start — jump into a random chat\n"
-                    "• ❤️ Find Girl · 😏 Find Boy — choose who you meet (Premium)\n"
-                    "• /profile — level up your matches\n"
-                    "• /invite — 5 friends = 7 days Premium, free\n\n"
-                    "🔒 No names · no usernames · no photos · no history\n"
-                    "🛡 You stay anonymous unless you tap /link\n\n"
-                    "👉 Tap Start and say hi to someone new.")
-    api("setMyShortDescription",
-        short_description="anonymous random chat ✨ real people, zero names — find a girl ❤️ or a boy 😏 tap start 💬")
-    api("setMyCommands", commands=[
-        {"command": "next", "description": "🔍 Find a new partner"},
-        {"command": "stop", "description": "🛑 End the current chat"},
-        {"command": "link", "description": "🔗 Share your Telegram profile"},
-        {"command": "rules", "description": "📜 Read the chat rules"},
-        {"command": "media", "description": "🎛 Choose which media you receive"},
-        {"command": "profile", "description": "👤 View or edit your profile"},
-        {"command": "premium", "description": "⭐ Premium — gender filter & unlimited searches"},
-        {"command": "invite", "description": "🎁 Invite 5 friends → 7 days Premium free"},
-        {"command": "daily", "description": "🔥 Daily reward — streak, coins & free Premium"},
-        {"command": "report", "description": "🚩 Report a user"},
-        {"command": "share", "description": "📤 Share the bot with friends"},
-        {"command": "blocklist", "description": "🚫 See all blocked users"},
-        {"command": "del", "description": "🗑 Delete your own message for both sides"},
-    ])
-    api("setChatMenuButton", menu_button={"type": "commands"})
-    log(f"startup: settings applied. tg-roulette running as @{me.get('username')}  (admin_id={ADMIN})")
+    log("startup: settings ...")
+    threading.Thread(target=apply_settings, daemon=True).start()
+    log(f"startup: tg-roulette running as @{me.get('username')}  (admin_id={ADMIN}) — polling now")
     offset = 0
     run_min = int(os.environ.get("RUN_MINUTES", "0") or 0)
     deadline = (time.time() + run_min * 60) if run_min else None
