@@ -13,7 +13,7 @@ Design:
 
 Config: ~/.config/tg-roulette/config.json   ->  run: python3 bot.py
 """
-import json, os, sqlite3, time, html, traceback, threading, random
+import json, os, sqlite3, time, html, traceback, threading, random, re
 from urllib.parse import quote
 import requests
 
@@ -57,6 +57,10 @@ CREATE TABLE IF NOT EXISTS msgmap(mid INTEGER PRIMARY KEY, owner INTEGER, partne
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
   method TEXT, ref TEXT, amount INTEGER, status TEXT DEFAULT 'pending', ts INTEGER);
 CREATE TABLE IF NOT EXISTS revokes(user_id INTEGER, reason TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY AUTOINCREMENT, reporter INTEGER,
+  target INTEGER, reason TEXT, ts INTEGER, status TEXT DEFAULT 'open');
+CREATE TABLE IF NOT EXISTS reconnects(from_id INTEGER, to_id INTEGER, ts INTEGER,
+  status TEXT DEFAULT 'pending', PRIMARY KEY(from_id, to_id));
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """)
 db.commit()
@@ -67,6 +71,10 @@ def ensure_col(table, col, decl):
     if col not in cols:
         db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}"); db.commit()
 ensure_col("users", "last_seen", "INTEGER DEFAULT 0")
+ensure_col("users", "tags", "TEXT DEFAULT ''")
+ensure_col("users", "streak", "INTEGER DEFAULT 0")
+ensure_col("users", "last_daily", "INTEGER DEFAULT 0")
+ensure_col("users", "coins", "INTEGER DEFAULT 0")
 
 # ---------------------------------------------------------------- api
 def api(method, **params):
@@ -223,6 +231,20 @@ def get_meta(k, d=None):
     return r["value"] if r else d
 def get_pref(uid): return get_meta(f"pref_{uid}", "any")
 
+def get_tags(uid):
+    r = u(uid)
+    return [t for t in ((r or {}).get("tags") or "").split("|") if t]
+
+def is_blocked(a, b):
+    return bool(db.execute("SELECT 1 FROM blocks WHERE (owner=? AND blocked=?) OR (owner=? AND blocked=?)",
+                           (a, b, b, a)).fetchone())
+
+def end_kb(other):
+    """Inline buttons shown under 'dialogue ended' notices."""
+    if not other: return None
+    return cb_kb([[{"text": "💌 Ask to reconnect", "callback_data": f"rc:{other}"}],
+                  [{"text": "🚩 Report", "callback_data": f"rep:{other}"}]])
+
 def get_partner(uid):
     r = db.execute("SELECT b AS p FROM pairs WHERE a=?", (uid,)).fetchone()
     if r: return r["p"]
@@ -294,6 +316,8 @@ def pair(a, b):
         if g == "f":   db.execute("UPDATE users SET n_girls=n_girls+1, since_girl=0 WHERE id=?", (x,))
         elif g == "m": db.execute("UPDATE users SET n_boys=n_boys+1, since_girl=since_girl+1 WHERE id=?", (x,))
     db.commit()
+    shared = [t for t in get_tags(a) if t in get_tags(b)]
+    shared_line = ("\n\n🎯 Shared interests: <b>" + html.escape(", ".join(shared[:6])) + "</b>") if shared else ""
     for x, y in ((a, b), (b, a)):
         tier = "⭐ Premium user" if is_premium(y) else "👤 Normal user"
         send(x, f"🎉 <b>Partner found</b> | {tier}\n\n"
@@ -301,7 +325,7 @@ def pair(a, b):
                 "/stop — end the dialogue\n"
                 "/link — share your telegram profile\n"
                 "/profile — complete your profile and max your chance to connect with opposite gender\n"
-                "/invite — invite 5 people to get premium for free", MAIN_KB)
+                "/invite — invite 5 people to get premium for free" + shared_line, MAIN_KB)
 
 # ---------------------------------------------------------------- keyboards
 BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM, BTN_SHARE = \
@@ -320,7 +344,7 @@ _g, _b = _kb_gb()
 MAIN_KB = {"keyboard": [[_g, _b],
                         [{"text": BTN_NEXT}, {"text": BTN_STOP}],
                         [{"text": BTN_PROF}, {"text": BTN_PREM}],
-                        [{"text": BTN_SHARE}]], "resize_keyboard": True}
+                        [{"text": BTN_SHARE}, {"text": "🎲 Icebreaker"}]], "resize_keyboard": True}
 
 def refit_main_kb():
     _g, _b = _kb_gb()
@@ -334,10 +358,76 @@ RULES = ("<b>📜 Chat Rules</b>\n"
          "━━━━━━━━━━━━━━━\n\n"
          "1️⃣ Be respectful — no harassment, hate or threats.\n"
          "2️⃣ No illegal content, minors, or non‑consensual material.\n"
-         "3️⃣ No spam, ads or scams.\n"
+         "3️⃣ No spam, ads or scams — links, @usernames, phone numbers & emails are auto‑blocked.\n"
          "4️⃣ Your identity stays private unless you use /link.\n"
          "5️⃣ Block & report anyone who breaks the rules.\n\n"
          "⚠️ Breaking these = permanent ban.")
+
+REPORT_REASONS = [("spam",  "📢 Spam / Ads"),
+                  ("abuse", "🤬 Harassment"),
+                  ("nudity","🔞 Nudity"),
+                  ("scam",  "💸 Scam"),
+                  ("minor", "🚨 Underage"),
+                  ("other", "📝 Other")]
+
+# spam filter patterns (links, @usernames, emails, phone numbers, UPI IDs)
+SPAM_PATTERNS = [
+    re.compile(r"(?i)\b(?:https?://|www\.|t\.me/|telegram\.me/|tg://)"),
+    re.compile(r"(?i)\b(?:[a-z0-9-]+\.)+(?:com|net|org|in|me|io|co|xyz|link|site|online|shop|app|info|biz)\b"),
+    re.compile(r"(?<!\w)@[A-Za-z0-9_]{4,}"),
+    re.compile(r"(?i)\b[\w.\-]+@[a-z0-9\-]+\.[a-z]{2,}\b"),
+    re.compile(r"(?i)\b[\w.\-]{2,}@(?:fam|upi|ybl|paytm|okaxis|okhdfcbank|okhdfcb|okicici|oksbi|axl|ibl|apl|jio|airtel|freecharge)\b"),
+    re.compile(r"(?<!\d)(?:\+?91[\s\-]?)?[6-9]\d{9}(?!\d)"),
+    re.compile(r"\+\d[\d\s\-]{9,}\d"),
+]
+def spam_hit(txt):
+    return bool(txt and any(p.search(txt) for p in SPAM_PATTERNS))
+
+ICEBREAKERS = [
+    "What's a movie or series you could rewatch forever?",
+    "Dogs or cats — pick one and defend it.",
+    "What's your most useless talent?",
+    "If you could teleport anywhere right now, where would you go?",
+    "What's the last song you had on repeat?",
+    "What's a food you'd never share?",
+    "What's the best part of your day so far?",
+    "What's your go-to karaoke song?",
+    "If you won ₹1 crore today, what's the first thing you'd buy?",
+    "What's a small thing that instantly makes your day better?",
+    "What fictional world would you live in?",
+    "Chai or coffee? Wrong answers only.",
+    "What's the most random fact you know?",
+    "If your life were a movie, what would the title be?",
+    "What's the best compliment you've ever received?",
+    "What's a hobby you've always wanted to try?",
+    "Night owl or early bird?",
+    "What's your longest streak of anything?",
+    "If you had to delete every app except one, which stays?",
+    "What's a hill you'd die on? (food opinions count)",
+    "What would your superhero power be — and its useless side effect?",
+    "Mountains or beach?",
+    "What's the last thing you laughed at?",
+    "What's something everyone likes but you secretly don't?",
+    "What's your most-used emoji and why?",
+    "If you could have dinner with anyone, dead or alive, who?",
+    "What's the best advice you've ever gotten?",
+    "Describe your ideal Sunday in 3 words.",
+    "What's the weirdest dream you remember?",
+    "What's a skill everyone should learn?",
+    "Rainy day plans — what are they?",
+    "What's your comfort food?",
+    "Which fictional character do you relate to the most?",
+    "You get one wish, but it can't be money — what is it?",
+    "What's a trend you secretly like?",
+    "What's the best trip you've ever taken?",
+    "Sunrise or sunset?",
+    "What's something you're proud of this week?",
+    "If you could instantly learn a language, which one?",
+    "What's the most fun you've had in a month?",
+]
+
+INTERESTS = ["Anime", "Gaming", "Music", "Study", "Movies", "Sports", "Memes", "Art",
+             "Travel", "Food", "Tech", "Books", "Fitness", "Fashion", "Night owl", "Deep talks"]
 
 HOW = ("<b>❓ How it works</b>\n"
        "━━━━━━━━━━━━━━━\n\n"
@@ -386,6 +476,7 @@ def profile_text_kb(uid):
            f"🎂 Age: <b>{r['age'] or '—'}</b>\n"
            f"⚧ Gender: <b>{ {'m':'♂ Male','f':'♀ Female','o':'Other'}.get(r['gender'],'—') }</b>\n"
            f"📝 About: <i>{html.escape(r['about'] or '—')}</i>\n"
+           f"🏷 Interests: <b>{html.escape(', '.join(get_tags(uid))) or '—'}</b>\n"
            "━━━━━━━━━━━━━━━\n"
            f"⭐ Premium: {status_line(uid)}\n"
            f"🔎 Searches left: <b>{'∞' if is_premium(uid) else r['searches']}</b>\n"
@@ -394,6 +485,7 @@ def profile_text_kb(uid):
                  {"text": "🎂 Age", "callback_data": "prof:age"}],
                 [{"text": "⚧ Gender", "callback_data": "prof:gender"},
                  {"text": "📝 About", "callback_data": "prof:about"}],
+                [{"text": "🏷 Interests", "callback_data": "prof:tags"}],
                 [{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
     return txt, kb
 
@@ -468,8 +560,8 @@ def cmd_next(uid):
         send(uid, "🚫 <b>Out of searches</b>\n\n⭐ /premium — unlimited searches\n🎁 /invite — earn more searches"); return
     p = end_pair(uid)
     if p:
-        send(uid, "👋 <b>You ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
-        send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
+        send(uid, "👋 <b>You ended the dialogue</b>\n\n/search — find a new partner", end_kb(p))
+        send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", end_kb(uid))
     if not is_premium(uid):
         db.execute("UPDATE users SET searches=searches-1 WHERE id=?", (uid,)); db.commit()
     db.execute("INSERT OR REPLACE INTO queue(user_id,joined) VALUES(?,?)", (uid, int(time.time())))
@@ -487,8 +579,8 @@ def cmd_next(uid):
 
 def cmd_stop(uid):
     p = end_pair(uid)
-    send(uid, "👋 <b>You ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
-    if p: send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
+    send(uid, "👋 <b>You ended the dialogue</b>\n\n/search — find a new partner", end_kb(p))
+    if p: send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", end_kb(uid))
 
 def cmd_link(uid):
     p = get_partner(uid)
@@ -570,7 +662,275 @@ def cmd_block(uid):
     db.execute("INSERT OR IGNORE INTO blocks(owner,blocked,ts) VALUES(?,?,?)", (uid, p, int(time.time()))); db.commit()
     end_pair(uid)
     send(uid, "🚫 Blocked & left the chat.")
-    send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
+    send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", end_kb(uid))
+
+# ---- report / ban ----
+def report_ask(uid, target):
+    if target == uid or target == ADMIN:
+        send(uid, "You can't report this user."); return
+    rows, row = [], []
+    for key, label in REPORT_REASONS:
+        row.append({"text": label, "callback_data": f"rrep:{target}:{key}"})
+        if len(row) == 2: rows.append(row); row = []
+    if row: rows.append(row)
+    rows.append([{"text": "⬅️ Cancel", "callback_data": "noop"}])
+    send(uid, "🚩 <b>Report this user</b>\n\nWhat happened? Your report is anonymous.",
+         cb_kb(rows))
+
+def cmd_report(uid):
+    p = get_partner(uid)
+    if not p:
+        send(uid, "You're not in a chat right now.\n<i>Use the 🚩 Report button under an ended chat, or /report while chatting.</i>"); return
+    report_ask(uid, p)
+
+def do_report(uid, target, reason):
+    if target == uid or target == ADMIN:
+        send(uid, "You can't report this user."); return
+    now = int(time.time())
+    if db.execute("SELECT 1 FROM reports WHERE reporter=? AND target=? AND ts>?",
+                  (uid, target, now - 86400)).fetchone():
+        send(uid, "✅ You already reported this user recently."); return
+    if db.execute("SELECT COUNT(*) c FROM reports WHERE reporter=? AND ts>?", (uid, now - 86400)).fetchone()["c"] >= 10:
+        send(uid, "⚠️ Too many reports today. Try again tomorrow."); return
+    label = dict(REPORT_REASONS).get(reason, "📝 Other")
+    db.execute("INSERT INTO reports(reporter,target,reason,ts,status) VALUES(?,?,?,?,'open')",
+               (uid, target, reason, now)); db.commit()
+    rid = db.execute("SELECT last_insert_rowid() i").fetchone()["i"]
+    send(uid, "✅ <b>Report sent</b>\n\nThanks — our team will review it.")
+    if ADMIN:
+        tr = u(target)
+        tstat = "🚫 banned" if tr and tr["banned"] else "active"
+        send(ADMIN, f"🚩 <b>Report #{rid}</b>\n\n"
+                    f"👤 Reporter: {display(uid)} · <code>{uid}</code>\n"
+                    f"🎯 Target: {display(target)} · <code>{target}</code> ({tstat})\n"
+                    f"Reason: <b>{label}</b>\n"
+                    f"🕒 {time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}",
+             cb_kb([[{"text": f"🚫 Ban {display(target)}", "callback_data": f"rban:{target}"},
+                     {"text": "✅ Dismiss", "callback_data": f"rdismiss:{rid}"}],
+                    [{"text": "📋 All reports", "callback_data": "reports:open"}]]))
+    # auto-dismiss other open reports? no; leave for admin
+
+def cmd_reports(uid, mid=None):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    rows = db.execute("SELECT * FROM reports WHERE status='open' ORDER BY ts DESC").fetchall()
+    if not rows:
+        t = "🚩 <b>Reports</b>\n\n✅ No open reports."
+        edit(uid, mid, t, back_kb()) if mid else send(uid, t, back_kb()); return
+    names = {k: v for k, v in REPORT_REASONS}
+    lines = [f"🚩 <b>OPEN REPORTS — {len(rows)}</b>", "━━━━━━━━━━━━━━━"]
+    kb = []
+    for r in rows[:10]:
+        tr = u(r["target"])
+        b = " 🚫 banned" if tr and tr["banned"] else ""
+        ts = time.strftime("%d %b %H:%M", time.localtime(r["ts"]))
+        lines.append(f"#{r['id']} · <b>{names.get(r['reason'], r['reason'])}</b>\n"
+                     f"   👤 {display(r['reporter'])} (<code>{r['reporter']}</code>) → "
+                     f"🎯 {display(r['target'])} (<code>{r['target']}</code>){b}\n"
+                     f"   🕒 {ts}")
+        kb.append([{"text": f"🚫 Ban {display(r['target'])}", "callback_data": f"rban:{r['target']}"},
+                   {"text": f"✅ Dismiss #{r['id']}", "callback_data": f"rdismiss:{r['id']}"}])
+    if len(rows) > 10:
+        lines.append(f"\n…and <b>{len(rows)-10}</b> more")
+    kb.append([{"text": "🔄 Refresh", "callback_data": "reports:open"}])
+    txt = "\n".join(lines)
+    edit(uid, mid, txt, cb_kb(kb)) if mid else send(uid, txt, cb_kb(kb))
+
+def do_ban(admin_uid, target, reason="Admin action"):
+    if admin_uid != ADMIN: return False
+    if target == ADMIN:
+        send(admin_uid, "You can't ban the admin."); return False
+    if not u(target):
+        db.execute("INSERT INTO users(id,created,banned) VALUES(?,?,1)", (target, int(time.time()))); db.commit()
+    db.execute("UPDATE users SET banned=1 WHERE id=?", (target,))
+    db.execute("DELETE FROM queue WHERE user_id=?", (target,))
+    db.commit()
+    p = end_pair(target)
+    send(target, f"🚫 <b>You have been banned from this bot.</b>\n\nReason: {html.escape(reason)}")
+    if p:
+        send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", end_kb(target))
+    return True
+
+def cmd_ban(uid, args):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    if not args:
+        send(uid, "Usage: <code>/ban &lt;user_id&gt; [reason]</code>\nSee /reports for open reports."); return
+    try: target = int(args[0])
+    except Exception: send(uid, "Usage: <code>/ban &lt;user_id&gt; [reason]</code>"); return
+    reason = " ".join(args[1:]) or "Admin action"
+    if do_ban(uid, target, reason):
+        db.execute("UPDATE reports SET status='banned' WHERE target=? AND status='open'", (target,)); db.commit()
+        send(uid, f"🚫 <b>Banned</b> <code>{target}</code> — {html.escape(reason)}")
+
+def cmd_unban(uid, args):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    if not args:
+        send(uid, "Usage: <code>/unban &lt;user_id&gt;</code>"); return
+    try: target = int(args[0])
+    except Exception: send(uid, "Usage: <code>/unban &lt;user_id&gt;</code>"); return
+    db.execute("UPDATE users SET banned=0 WHERE id=?", (target,)); db.commit()
+    send(uid, f"✅ <b>Unbanned</b> <code>{target}</code>.")
+    send(target, "✅ Your access has been restored. Welcome back!")
+
+def cmd_bans(uid):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    rows = db.execute("SELECT id, nickname FROM users WHERE banned=1 ORDER BY id").fetchall()
+    if not rows:
+        send(uid, "✅ No banned users."); return
+    lines = [f"🚫 <b>Banned users — {len(rows)}</b>", "━━━━━━━━━━━━━━━"]
+    for r in rows[:30]:
+        lines.append(f"• <code>{r['id']}</code> {html.escape(r['nickname'] or 'Stranger')}")
+    lines.append("\n<i>Use /unban &lt;id&gt; to restore access.</i>")
+    send(uid, "\n".join(lines))
+
+# ---- spam filter toggle ----
+def cmd_spamfilter(uid, args):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    a = (args[0].lower() if args else "")
+    if a in ("on", "off"):
+        set_meta("spam_filter", "1" if a == "on" else "0")
+    send(uid, f"🛡 Spam filter: <b>{'ON' if get_meta('spam_filter','1') != '0' else 'OFF'}</b>\n"
+              "<i>Usage: /spamfilter on|off</i>")
+
+# ---- daily streak + coins ----
+def _daynum(ts): return int(time.strftime("%Y%m%d", time.localtime(ts)))
+
+def check_daily(uid):
+    r = u(uid)
+    if not r or uid == ADMIN: return
+    now = int(time.time()); today = _daynum(now)
+    if (r["last_daily"] or 0) >= today: return
+    yest = _daynum(now - 86400)
+    streak = ((r["streak"] or 0) + 1) if (r["last_daily"] or 0) == yest else 1
+    coins_gain = 3 if streak % 7 == 0 else 1
+    bonus, until = "", r["premium_until"] or 0
+    if streak % 7 == 0:
+        until = max(now, until) + 86400
+        bonus = "\n👑 <b>7-day streak bonus:</b> +1 day Premium free!"
+    db.execute("UPDATE users SET streak=?, last_daily=?, coins=COALESCE(coins,0)+?, searches=searches+?, premium_until=? WHERE id=?",
+               (streak, today, coins_gain, 5, until, uid)); db.commit()
+    to_next = 7 - (streak % 7)
+    send(uid, f"🔥 <b>Day {streak} streak!</b>\n"
+              f"🎁 +5 searches · 🪙 +{coins_gain} coins{bonus}\n"
+              f"<i>Next 7-day Premium reward in {to_next} day(s).</i>")
+
+def daily_text_kb(uid):
+    r = u(uid)
+    streak = r["streak"] or 0; coins = r["coins"] or 0
+    to_next = 7 - (streak % 7)
+    txt = ("🔥 <b>DAILY STREAK</b>\n"
+           "━━━━━━━━━━━━━━━\n\n"
+           f"🔥 Streak: <b>{streak}</b> day(s)\n"
+           f"🪙 Coins: <b>{coins}</b>\n"
+           f"👑 7-day Premium reward in: <b>{to_next}</b> day(s)\n\n"
+           "Every day you open the bot: <b>+5 searches</b> and <b>+1 coin</b>.\n"
+           "Day 7 of a streak: <b>+3 coins</b> and <b>1 day Premium free</b>.\n\n"
+           "🪙 <b>10 coins = 1 day Premium</b>")
+    rows = []
+    if coins >= 10:
+        rows.append([{"text": "👑 Redeem 10 coins → 1 day Premium", "callback_data": "coins:redeem"}])
+    else:
+        rows.append([{"text": f"🪙 {coins}/10 — keep going!", "callback_data": "coins:none"}])
+    rows.append([{"text": "⬅️ Back to menu", "callback_data": "menu:home"}])
+    return txt, cb_kb(rows)
+
+def cmd_daily(uid):
+    txt, kb = daily_text_kb(uid); send(uid, txt, kb)
+
+def redeem_coins(uid):
+    r = u(uid)
+    if not r or (r["coins"] or 0) < 10:
+        send(uid, "🪙 You need 10 coins to redeem — keep your streak going!"); return
+    now = int(time.time())
+    until = max(now, r["premium_until"] or 0) + 86400
+    db.execute("UPDATE users SET coins=coins-10, premium_until=? WHERE id=?", (until, uid)); db.commit()
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(until))
+    send(uid, f"👑 <b>1 day Premium redeemed!</b>\n\n✅ Premium active until <b>{when}</b>.")
+
+# ---- icebreakers ----
+BTN_ICE = "🎲 Icebreaker"
+def icebreak(uid):
+    p = get_partner(uid)
+    if not p:
+        send(uid, "🎲 <b>Icebreakers</b> are for chats!\n\nTap ➡️ Next to find a partner first.", MAIN_KB); return
+    q = random.choice(ICEBREAKERS)
+    txt = f"🧊 <b>Icebreaker</b>\n\n{q}"
+    kb = cb_kb([[{"text": "🎲 Another", "callback_data": "ice:next"}]])
+    send(uid, txt, kb); send(p, txt, kb)
+
+# ---- interests ----
+TAGS_TEXT = ("🏷 <b>Your interests</b>\n"
+             "Pick what you love — shared interests show up when you match.\n"
+             "Tap to toggle:")
+def tags_kb(uid):
+    cur = set(get_tags(uid)); rows, row = [], []
+    for i, t in enumerate(INTERESTS):
+        row.append({"text": ("✅ " if t in cur else "⬜ ") + t, "callback_data": f"tag:{i}"})
+        if len(row) == 2: rows.append(row); row = []
+    if row: rows.append(row)
+    rows.append([{"text": "⬅️ Back to profile", "callback_data": "menu:profile"}])
+    return cb_kb(rows)
+
+def toggle_tag(uid, i):
+    if not (0 <= i < len(INTERESTS)): return
+    cur = get_tags(uid); t = INTERESTS[i]
+    if t in cur: cur.remove(t)
+    else: cur.append(t)
+    db.execute("UPDATE users SET tags=? WHERE id=?", ("|".join(cur), uid)); db.commit()
+
+# ---- reconnect ----
+def rc_ask(uid, other):
+    if other == uid or other == ADMIN:
+        send(uid, "Not available."); return
+    if is_blocked(uid, other):
+        send(uid, "🚫 Can't reconnect — one of you blocked the other."); return
+    orow = u(other)
+    if orow and orow["banned"]:
+        send(uid, "Not available."); return
+    now = int(time.time())
+    row = db.execute("SELECT * FROM reconnects WHERE from_id=? AND to_id=?", (uid, other)).fetchone()
+    if row and row["status"] == "pending" and now - row["ts"] < 86400:
+        send(uid, "💌 You already asked them — waiting for their reply."); return
+    db.execute("INSERT OR REPLACE INTO reconnects(from_id,to_id,ts,status) VALUES(?,?,?,'pending')",
+               (uid, other, now)); db.commit()
+    send(uid, "💌 <b>Reconnect request sent</b>\n\nIf they accept, you'll be connected again.", MAIN_KB)
+    send(other, "💌 <b>Your last partner wants to chat again</b>\n\nAccept to reconnect?",
+         cb_kb([[{"text": "✅ Accept", "callback_data": f"rcok:{uid}"},
+                 {"text": "❌ Decline", "callback_data": f"rcno:{uid}"}]]))
+
+def rc_accept(uid, other, mid=None):
+    now = int(time.time())
+    req = db.execute("SELECT * FROM reconnects WHERE from_id=? AND to_id=? AND status='pending'",
+                     (other, uid)).fetchone()
+    if not req or now - req["ts"] > 3 * 86400:
+        send(uid, "⌛ This reconnect request has expired."); return
+    if is_blocked(uid, other):
+        send(uid, "🚫 Can't reconnect — one of you blocked the other."); return
+    if ((u(other) or {}).get("banned")) or ((u(uid) or {}).get("banned")):
+        send(uid, "Not available."); return
+    if get_partner(uid):
+        send(uid, "💬 You're in a chat right now — finish it first, then tap Accept again."); return
+    op = get_partner(other)
+    if op and op != uid:
+        send(uid, "⏳ They're in another chat right now — try again in a little while."); return
+    db.execute("UPDATE reconnects SET status='accepted' WHERE from_id=? AND to_id=?", (other, uid))
+    db.execute("DELETE FROM reconnects WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?)",
+               (uid, other, other, uid))
+    db.commit()
+    db.execute("DELETE FROM queue WHERE user_id IN (?,?)", (other, uid)); db.commit()
+    pair(other, uid)
+    send(other, "💌 <b>Your last partner accepted!</b> You're reconnected.")
+    if mid: edit(uid, mid, "✅ <b>Reconnected</b> — say hi again 👋")
+    else: send(uid, "✅ <b>Reconnected</b> — say hi again 👋")
+
+def rc_decline(uid, other, mid=None):
+    db.execute("UPDATE reconnects SET status='declined' WHERE from_id=? AND to_id=?", (other, uid)); db.commit()
+    if mid: edit(uid, mid, "❌ <b>Reconnect declined.</b>")
+    send(other, "😔 Your last partner declined to reconnect.")
 
 def cmd_stats(uid, mid=None):
     """Admin-only dashboard."""
@@ -584,6 +944,8 @@ def cmd_stats(uid, mid=None):
     paid     = one("SELECT COUNT(DISTINCT user_id) FROM payments WHERE status='approved'")
     revenue  = one("SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='approved'")
     pending  = one("SELECT COUNT(*) FROM payments WHERE status='pending'")
+    openrep  = one("SELECT COUNT(*) FROM reports WHERE status='open'")
+    banned   = one("SELECT COUNT(*) FROM users WHERE banned=1")
     chatting = one("SELECT COUNT(*) FROM users WHERE state='chatting'")
     searching= one("SELECT COUNT(*) FROM queue")
     online5  = one("SELECT COUNT(*) FROM users WHERE last_seen > ?", now - 300)
@@ -601,11 +963,13 @@ def cmd_stats(uid, mid=None):
            f"⭐ <b>Premium active:</b> {prem}\n"
            f"💳 <b>Paid users:</b> {paid}  ·  💰 <b>₹{revenue}</b> earned\n"
            f"⏳ Pending payments: <b>{pending}</b>\n"
+           f"🚩 Open reports: <b>{openrep}</b>  ·  🚫 Banned: <b>{banned}</b>\n"
            "━━━━━━━━━━━━━━━\n"
            f"<i>{time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}</i>")
     kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": "stats:refresh"},
                  {"text": f"⏳ Pending ({pending})", "callback_data": "pending:open"}],
-                [{"text": f"⭐ Premium users ({prem})", "callback_data": "plist:0"}]])
+                [{"text": f"⭐ Premium users ({prem})", "callback_data": "plist:0"},
+                 {"text": f"🚩 Reports ({openrep})", "callback_data": "reports:open"}]])
     edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
 def free_premium_users():
     now = int(time.time())
@@ -903,6 +1267,11 @@ def relay(uid, msg):
     if kind not in set((u(p)["media"] or "").split(",")):
         send(uid, f"⚠️ Your partner doesn't accept {kind}. Not delivered."); return
     txt = msg.get("text") or msg.get("caption") or ""
+    if uid != ADMIN and get_meta("spam_filter", "1") != "0" and spam_hit(txt):
+        send(uid, "🛡 <b>Message blocked</b>\n\n"
+                  "Links, @usernames, emails, phone numbers and payment IDs aren't allowed in chat.\n"
+                  "Use /link to share your profile.")
+        return
     delay = min(2.6, 0.5 + len(txt) * 0.025) if txt else 0.7
     delay *= random.uniform(0.8, 1.25)
     threading.Thread(target=_deliver, args=(p, uid, msg["message_id"], delay), daemon=True).start()
@@ -911,9 +1280,15 @@ def relay(uid, msg):
 def handle(msg):
     uid = msg["from"]["id"]; text = (msg.get("text") or "").strip()
     ensure_user(msg["from"]); touch(uid)
+    ru = u(uid)
+    if ru and ru["banned"] and uid != ADMIN:           # banned users are blocked
+        send(uid, "🚫 <b>You are banned from this bot.</b>")
+        return
     if not bot_enabled() and uid != ADMIN:      # maintenance gate (admin bypasses)
         send(uid, "🛠 <b>Quick maintenance.</b>\nWe'll be back in a few minutes — please try again shortly. 🥀")
         return
+    refill(uid)
+    check_daily(uid)
 
     # (sticker/emoji ID echo removed — it was spamming the admin and blocking relay)
 
@@ -925,6 +1300,7 @@ def handle(msg):
     if text == BTN_PROF: cmd_profile(uid); return
     if text == BTN_PREM: cmd_premium(uid); return
     if text == BTN_SHARE: cmd_share(uid); return
+    if text == BTN_ICE: icebreak(uid); return
 
     if text.startswith("/"):
         parts = text.split()
@@ -959,6 +1335,16 @@ def handle(msg):
             return
         if cmd in ("whoami", "myid"):
             send(uid, f"🆔 Your id: <code>{uid}</code>\nAdmin: {'✅ yes' if uid == ADMIN else 'no'}"); return
+        if cmd in ("reports", "reportlist"):
+            cmd_reports(uid); return
+        if cmd == "ban":
+            cmd_ban(uid, args); return
+        if cmd == "unban":
+            cmd_unban(uid, args); return
+        if cmd in ("bans", "banlist"):
+            cmd_bans(uid); return
+        if cmd == "spamfilter":
+            cmd_spamfilter(uid, args); return
         if cmd in ("stats", "admin", "dashboard"):
             cmd_stats(uid); return
         if cmd in ("freeloaders", "audit", "unpaid"):
@@ -985,6 +1371,8 @@ def handle(msg):
             "next": cmd_next, "search": cmd_next, "stop": cmd_stop, "link": cmd_link, "profile": cmd_profile,
             "premium": cmd_premium, "invite": cmd_invite, "blocklist": cmd_blocklist,
             "media": cmd_media, "block": cmd_block, "share": cmd_share,
+            "daily": cmd_daily, "streak": cmd_daily, "report": cmd_report,
+            "icebreaker": icebreak, "ice": icebreak,
             "rules": lambda x: send(x, RULES),
             "del": lambda x: cmd_del(x, msg.get("reply_to_message", {}).get("message_id")),
         }
@@ -1014,6 +1402,67 @@ def handle(msg):
 def handle_cb(cb):
     uid = cb["from"]["id"]; data = cb.get("data", ""); mid = cb["message"]["message_id"]
     answer_cb(cb["id"]); touch(uid)
+    ru = u(uid)
+    if ru and ru["banned"] and uid != ADMIN:
+        send(uid, "🚫 <b>You are banned from this bot.</b>"); return
+    if not bot_enabled() and uid != ADMIN:
+        send(uid, "🛠 <b>Quick maintenance.</b> Please try again shortly. 🥀"); return
+    refill(uid); check_daily(uid)
+
+    # ---- report / ban callbacks ----
+    if data.startswith("rrep:"):
+        try:
+            _, t, reason = data.split(":", 2)
+            do_report(uid, int(t), reason)
+        except Exception: traceback.print_exc()
+        return
+    if data == "reports:open":
+        if uid == ADMIN: cmd_reports(uid, mid)
+        return
+    if data.startswith("rban:"):
+        if uid != ADMIN: return
+        try: target = int(data.split(":", 1)[1])
+        except Exception: return
+        if do_ban(uid, target, "Reported by users"):
+            db.execute("UPDATE reports SET status='banned' WHERE target=? AND status='open'", (target,)); db.commit()
+            cmd_reports(uid, mid)
+        return
+    if data.startswith("rdismiss:"):
+        if uid != ADMIN: return
+        try: rid = int(data.split(":", 1)[1])
+        except Exception: return
+        db.execute("UPDATE reports SET status='dismissed' WHERE id=?", (rid,)); db.commit()
+        cmd_reports(uid, mid); return
+    if data.startswith("rep:"):
+        try: report_ask(uid, int(data.split(":", 1)[1]))
+        except Exception: pass
+        return
+
+    # ---- reconnect callbacks ----
+    if data.startswith("rcok:"):
+        try: rc_accept(uid, int(data.split(":", 1)[1]), mid)
+        except Exception: traceback.print_exc()
+        return
+    if data.startswith("rcno:"):
+        try: rc_decline(uid, int(data.split(":", 1)[1]), mid)
+        except Exception: pass
+        return
+    if data.startswith("rc:"):
+        try: rc_ask(uid, int(data.split(":", 1)[1]))
+        except Exception: pass
+        return
+
+    # ---- icebreaker / tags / coins ----
+    if data == "ice:next":
+        icebreak(uid); return
+    if data.startswith("tag:"):
+        try: toggle_tag(uid, int(data.split(":", 1)[1]))
+        except Exception: pass
+        edit(uid, mid, TAGS_TEXT, tags_kb(uid)); return
+    if data == "coins:redeem":
+        redeem_coins(uid); return
+    if data in ("coins:none", "noop"):
+        return
 
     # ---- admin approve/reject ----
     if data.startswith("approve:") or data.startswith("reject:"):
@@ -1119,6 +1568,8 @@ def handle_cb(cb):
             send(uid, "Pick your gender:", cb_kb([[{"text": "♂ Male", "callback_data": "gset:m"},
                                                    {"text": "♀ Female", "callback_data": "gset:f"},
                                                    {"text": "⚧ Other", "callback_data": "gset:o"}]]))
+        elif f == "tags":
+            edit(uid, mid, TAGS_TEXT, tags_kb(uid)); return
         else:
             db.execute("UPDATE users SET state_data=? WHERE id=?", (f"set:{f}", uid)); db.commit()
             send(uid, PROFILE_PROMPT[f])
@@ -1160,6 +1611,8 @@ def main():
         {"command": "profile", "description": "👤 View or edit your profile"},
         {"command": "premium", "description": "⭐ Premium — gender filter & unlimited searches"},
         {"command": "invite", "description": "🎁 Invite 5 friends → 7 days Premium free"},
+        {"command": "daily", "description": "🔥 Daily reward — streak, coins & free Premium"},
+        {"command": "report", "description": "🚩 Report a user"},
         {"command": "share", "description": "📤 Share the bot with friends"},
         {"command": "blocklist", "description": "🚫 See all blocked users"},
         {"command": "del", "description": "🗑 Delete your own message for both sides"},
