@@ -1014,7 +1014,7 @@ def main():
                     "🛡 You stay anonymous unless you tap /link\n\n"
                     "👉 Tap Start and say hi to someone new.")
     api("setMyShortDescription",
-        short_description="Anonymous random chat with real strangers 💬✨ No names, no photos — just vibes. Find a girl or boy 💘")
+        short_description="anonymous random chat ✨ real people, zero names — find a girl ❤️ or a boy 😏 tap start 💬")
     api("setMyCommands", commands=[
         {"command": "next", "description": "🔍 Find a new partner"},
         {"command": "stop", "description": "🛑 End the current chat"},
