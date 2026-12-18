@@ -175,6 +175,10 @@ def handle_channel_post(msg):
                     "<i>This connecting post was not broadcast.</i>")
         return
     if (msg.get("from") or {}).get("is_bot"): return     # ignore the bot's own posts
+    if not announce_enabled():
+        send(ADMIN, "📴 Channel post <b>not broadcast</b> — announcements are <b>OFF</b>.\n"
+                    "Use <code>/announce on</code> to enable.")
+        return
     n = broadcast_copy(cid, msg["message_id"])
     send(ADMIN, f"📣 Broadcasting your channel post to <b>{n}</b> users…")
 
@@ -1183,20 +1187,33 @@ def cmd_toggle(uid, force=None):
     else:
         send(uid, "🛠 <b>Bot PAUSED.</b>\nUsers now get a maintenance notice. You can still use all commands.\n\nSend /toggle to resume.")
 
+def announce_enabled(): return get_meta("announce_enabled", "1") != "0"
+
 def cmd_announce(uid, arg):
     if uid != ADMIN:
         send(uid, "⛔ This command is for the admin only."); return
     arg = (arg or "").strip()
-    if not arg:
-        send(uid, "📣 <b>Announce</b>\n\n"
-                  "<code>/announce &lt;text&gt;</code> — send a message to <b>all bot users</b>\n\n"
-                  "💡 Or just <b>post in your channel</b> — the bot auto-sends it to every user's DM.\n"
-                  "See /channel for status.")
+    low = arg.lower()
+    if not arg or low in ("on", "off", "status"):
+        if low == "on": set_meta("announce_enabled", "1")
+        elif low == "off": set_meta("announce_enabled", "0")
+        st = "ON" if announce_enabled() else "OFF"
+        send(uid, f"📣 <b>Announcements: {st}</b>\n\n"
+                  "<code>/announce on</code> · <code>/announce off</code> — toggle broadcasts\n"
+                  "<code>/announce &lt;text&gt;</code> — shows a <b>preview</b>, then tap ✅ Send to broadcast to all users\n\n"
+                  "💡 When ON, any post you make in your channel is auto-sent to every user's DM.\n"
+                  "See /channel for channel status.")
         return
-    n = broadcast_text(arg)
-    if get_meta("channel_id"):
-        announce(arg)      # also show it in the channel (bot post → not re-broadcast)
-    send(uid, f"📣 Sending to <b>{n}</b> users…")
+    if not announce_enabled():
+        send(uid, "📣 Announcements are <b>OFF</b>.\n\nUse <code>/announce on</code> to enable before sending."); return
+    tok = str(int(time.time() * 1000))[-9:]
+    set_meta(f"annpend_{tok}", arg)
+    n = len(_bc_recipients())
+    send(uid, f"📣 <b>Preview — not sent yet</b>\n"
+              f"━━━━━━━━━━━━━━━\n\n{arg}\n\n"
+              f"━━━━━━━━━━━━━━━\n👥 Will be sent to <b>{n}</b> users.",
+         cb_kb([[{"text": f"✅ Send to {n} users", "callback_data": f"annsend:{tok}"},
+                 {"text": "❌ Cancel", "callback_data": f"anncancel:{tok}"}]]))
 
 def cmd_channel(uid):
     if uid != ADMIN:
@@ -1212,6 +1229,7 @@ def cmd_channel(uid):
               f"✅ Status: <b>Connected</b>\n"
               f"Name: <b>{html.escape(get_meta('channel_title','channel'))}</b>\n"
               f"ID: <code>{ch}</code>\n"
+              f"Announcements: <b>{'ON' if announce_enabled() else 'OFF'}</b> (<code>/announce on|off</code>)\n"
               f"Auto-broadcast: <b>any post you make there → all bot users' DMs</b>")
 
 def cmd_seticon(uid, arg):
@@ -1486,6 +1504,25 @@ def handle_cb(cb):
             db.execute("UPDATE payments SET status='rejected' WHERE user_id=? AND status='pending'", (target,)); db.commit()
             send(target, "❌ Your payment could not be verified. Please contact support.")
         cmd_pending(uid, mid)   # refresh the inbox
+        return
+
+    # ---- announcement confirm / cancel (admin only) ----
+    if data.startswith("annsend:") or data.startswith("anncancel:"):
+        if uid != ADMIN: return
+        tok = data.split(":", 1)[1]
+        key = f"annpend_{tok}"
+        txt = get_meta(key)
+        db.execute("DELETE FROM meta WHERE key=?", (key,)); db.commit()
+        if data.startswith("anncancel:"):
+            edit(uid, mid, "📣 Announcement <b>cancelled</b> — nothing was sent."); return
+        if not txt:
+            edit(uid, mid, "⌛ This preview has expired — run /announce again."); return
+        if not announce_enabled():
+            edit(uid, mid, "📴 Announcements are <b>OFF</b> — nothing sent."); return
+        n = broadcast_text(txt)
+        if get_meta("channel_id"):
+            announce(txt)
+        edit(uid, mid, f"📣 Sending to <b>{n}</b> users…")
         return
 
     # ---- menu navigation ----
