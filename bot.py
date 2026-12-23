@@ -702,9 +702,6 @@ def cmd_start(uid, payload=None):
 
 def cmd_next(uid):
     ensure_user({"id": uid}); refill(uid)
-    if not is_registered(uid):
-        send(uid, "👋 Please complete your profile first.")
-        reg_prompt(uid); return
     if not is_premium(uid) and u(uid)["searches"] <= 0:
         send(uid, "🚫 <b>Out of searches</b>\n\n⭐ /premium — unlimited searches\n🎁 /invite — earn more searches"); return
     p = end_pair(uid)
@@ -1453,26 +1450,23 @@ def handle(msg):
         send(uid, "🛠 <b>Quick maintenance.</b>\nWe'll be back in a few minutes — please try again shortly. 🥀")
         return
 
-    # ---- mandatory registration gate (new users must complete profile first) ----
+    # ---- onboarding is shown on /start, but nobody is blocked from connecting ----
     ru = ru or {}
     if uid != ADMIN and not ru.get("registered"):
-        _free_partner_for_gate(uid)
+        in_reg = (ru.get("state_data") or "").startswith("reg:")
         if text.startswith("/"):
             parts0 = text.split()
             cmd0 = parts0[0].lower().lstrip("/").split("@")[0]
             if cmd0 == "start":
                 cmd_start(uid, parts0[1] if len(parts0) > 1 else None)
-            else:
-                send(uid, "👋 Please complete your profile first — it takes 10 seconds.")
-                reg_prompt(uid)
-            return
-        if text in (BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM, BTN_SHARE, BTN_ICE):
-            send(uid, "👋 Please complete your profile first — it takes 10 seconds.")
-            reg_prompt(uid); return
-        if not text:
-            send(uid, "Please answer the question above to continue.")
-            reg_prompt(uid); return
-        reg_handle_text(uid, text); return
+                return
+            if in_reg:                      # user skipped onboarding — clear pending step, let them use the bot
+                db.execute("UPDATE users SET state_data=NULL WHERE id=?", (uid,)); db.commit()
+        elif text in (BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM, BTN_SHARE, BTN_ICE):
+            if in_reg:
+                db.execute("UPDATE users SET state_data=NULL WHERE id=?", (uid,)); db.commit()
+        elif text and in_reg:               # plain-text answer to the current onboarding step
+            reg_handle_text(uid, text); return
 
     refill(uid)
     check_daily(uid)
@@ -1600,16 +1594,14 @@ def handle_cb(cb):
     if not bot_enabled() and uid != ADMIN:
         send(uid, "🛠 <b>Quick maintenance.</b> Please try again shortly. 🥀"); return
 
-    # ---- registration gate for callbacks ----
+    # ---- onboarding gender buttons (never blocks other features) ----
     ru = ru or {}
-    if uid != ADMIN and (not ru.get("registered") or data.startswith("regg:")):
-        if data.startswith("regg:"):
-            if not ru.get("registered") and (ru.get("state_data") or "") == "reg:gender":
-                reg_gender(uid, data.split(":", 1)[1], mid)
-            return
-        _free_partner_for_gate(uid)
-        send(uid, "👋 Please complete your profile first — it takes 10 seconds.")
-        reg_prompt(uid); return
+    if data.startswith("regg:"):
+        if uid != ADMIN and not ru.get("registered") and (ru.get("state_data") or "") == "reg:gender":
+            reg_gender(uid, data.split(":", 1)[1], mid)
+        return
+    if uid != ADMIN and not ru.get("registered") and (ru.get("state_data") or "").startswith("reg:"):
+        db.execute("UPDATE users SET state_data=NULL WHERE id=?", (uid,)); db.commit()
 
     refill(uid); check_daily(uid)
 
