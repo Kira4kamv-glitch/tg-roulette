@@ -81,6 +81,8 @@ ensure_col("users", "tags", "TEXT DEFAULT ''")
 ensure_col("users", "streak", "INTEGER DEFAULT 0")
 ensure_col("users", "last_daily", "INTEGER DEFAULT 0")
 ensure_col("users", "coins", "INTEGER DEFAULT 0")
+ensure_col("users", "registered", "INTEGER DEFAULT 0")
+ensure_col("users", "country", "TEXT DEFAULT ''")
 
 # ---------------------------------------------------------------- api
 def api(method, **params):
@@ -502,6 +504,7 @@ def profile_text_kb(uid):
            f"🏷 Nickname: <b>{html.escape(r['nickname'] or 'Stranger')}</b>\n"
            f"🎂 Age: <b>{r['age'] or '—'}</b>\n"
            f"⚧ Gender: <b>{ {'m':'♂ Male','f':'♀ Female','o':'Other'}.get(r['gender'],'—') }</b>\n"
+           f"🌍 Country: <b>{html.escape(r['country'] or '—')}</b>\n"
            f"📝 About: <i>{html.escape(r['about'] or '—')}</i>\n"
            f"🏷 Interests: <b>{html.escape(', '.join(get_tags(uid))) or '—'}</b>\n"
            "━━━━━━━━━━━━━━━\n"
@@ -511,7 +514,8 @@ def profile_text_kb(uid):
     kb = cb_kb([[{"text": "✏️ Nickname", "callback_data": "prof:nick"},
                  {"text": "🎂 Age", "callback_data": "prof:age"}],
                 [{"text": "⚧ Gender", "callback_data": "prof:gender"},
-                 {"text": "📝 About", "callback_data": "prof:about"}],
+                 {"text": "🌍 Country", "callback_data": "prof:country"}],
+                [{"text": "📝 About", "callback_data": "prof:about"}],
                 [{"text": "🏷 Interests", "callback_data": "prof:tags"}],
                 [{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
     return txt, kb
@@ -564,6 +568,77 @@ def show_home(uid, mid=None):
     return edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
 
 # ---------------------------------------------------------------- command handlers
+# ---- mandatory onboarding: age -> gender -> country ----
+REG_WELCOME = ("🩵 <b>Welcome to Anonymous Chat!</b>\n\n"
+               "Talk to random people anonymously.\n"
+               "No name, no pressure.\n"
+               "First, let's quickly set up your profile.")
+REG_AGE = "📅 Send your <b>age</b> (18-80):"
+REG_GENDER = "🌍 Select your <b>gender</b>:"
+REG_COUNTRY = "🌐 Send your <b>country</b> (e.g. India):"
+
+def reg_kb():
+    return cb_kb([[{"text": "👨 Male", "callback_data": "regg:m"},
+                   {"text": "👩 Female", "callback_data": "regg:f"}]])
+
+def is_registered(uid):
+    if uid == ADMIN: return True
+    r = u(uid)
+    return bool(r and r.get("registered"))
+
+def start_registration(uid, fresh=True):
+    db.execute("UPDATE users SET state_data='reg:age' WHERE id=?", (uid,)); db.commit()
+    if fresh:
+        send(uid, REG_WELCOME)
+    send(uid, REG_AGE)
+
+def reg_prompt(uid):
+    """Re-send the prompt for the user's current onboarding step."""
+    st = (u(uid) or {}).get("state_data") or ""
+    if st == "reg:gender":
+        send(uid, REG_GENDER, reg_kb())
+    elif st == "reg:country":
+        send(uid, REG_COUNTRY)
+    else:
+        if st != "reg:age":
+            db.execute("UPDATE users SET state_data='reg:age' WHERE id=?", (uid,)); db.commit()
+        send(uid, REG_AGE)
+
+def _free_partner_for_gate(uid):
+    """If an unregistered user was mid-chat, release their partner cleanly."""
+    p = get_partner(uid)
+    if p:
+        end_pair(uid)
+        send(p, "💨 <b>Your partner ended the dialogue</b>\n\n/search — find a new partner", MAIN_KB)
+
+def reg_handle_text(uid, text):
+    st = (u(uid) or {}).get("state_data") or ""
+    if not st.startswith("reg:"):
+        start_registration(uid, fresh=True); return
+    if st == "reg:gender":
+        send(uid, "👆 Please select your <b>gender</b> using the buttons above."); return
+    if st == "reg:country":
+        c = " ".join(text.split())[:40]
+        if len(c) < 2 or not any(ch.isalpha() for ch in c):
+            send(uid, "⚠️ Please send a valid <b>country</b> name (e.g. India)."); return
+        db.execute("UPDATE users SET country=?, registered=1, state_data=NULL WHERE id=?", (c, uid)); db.commit()
+        send(uid, "✅ <b>Registration complete!</b>")
+        cmd_next(uid)
+        return
+    # age step
+    t = text.strip()
+    if not t.isdigit() or not (18 <= int(t) <= 80):
+        send(uid, "⚠️ Please send a valid <b>age</b> between 18 and 80."); return
+    db.execute("UPDATE users SET age=?, state_data='reg:gender' WHERE id=?", (int(t), uid)); db.commit()
+    send(uid, REG_GENDER, reg_kb())
+
+def reg_gender(uid, g, mid):
+    if g not in ("m", "f"): return
+    db.execute("UPDATE users SET gender=?, state_data='reg:country' WHERE id=?", (g, uid)); db.commit()
+    try: api("editMessageReplyMarkup", chat_id=uid, message_id=mid, reply_markup={"inline_keyboard": []})
+    except Exception: pass
+    send(uid, REG_COUNTRY)
+
 def cmd_start(uid, payload=None):
     ensure_user({"id": uid})
     if payload and payload.startswith("ref_"):
@@ -579,10 +654,21 @@ def cmd_start(uid, payload=None):
                 grant_premium(inviter, CFG["premium_invite_days"])
                 send(inviter, f"⭐ <b>{CFG['invites_for_premium']} invites reached</b> — "
                               f"{CFG['premium_invite_days']} days of <b>Premium</b> unlocked, free.")
+    if not is_registered(uid):
+        st = (u(uid) or {}).get("state_data") or ""
+        if st.startswith("reg:"):
+            send(uid, "📝 Finish your registration first 👇")
+            reg_prompt(uid)
+        else:
+            start_registration(uid, fresh=True)
+        return
     show_home(uid)
 
 def cmd_next(uid):
     ensure_user({"id": uid}); refill(uid)
+    if not is_registered(uid):
+        send(uid, "👋 Please complete your profile first.")
+        reg_prompt(uid); return
     if not is_premium(uid) and u(uid)["searches"] <= 0:
         send(uid, "🚫 <b>Out of searches</b>\n\n⭐ /premium — unlimited searches\n🎁 /invite — earn more searches"); return
     p = end_pair(uid)
@@ -631,7 +717,8 @@ def cmd_profile(uid):
 
 PROFILE_PROMPT = {"nick": "Please send your nickname (max 20 chars).",
                   "age": "Please send your age (a number).",
-                  "about": "Please send a short 'about' (max 120 chars)."}
+                  "about": "Please send a short 'about' (max 120 chars).",
+                  "country": "🌐 Send your <b>country</b> (e.g. India):"}
 
 def cmd_premium(uid):
     txt, kb = premium_text_kb(uid); send(uid, txt, kb)
@@ -1329,6 +1416,28 @@ def handle(msg):
     if not bot_enabled() and uid != ADMIN:      # maintenance gate (admin bypasses)
         send(uid, "🛠 <b>Quick maintenance.</b>\nWe'll be back in a few minutes — please try again shortly. 🥀")
         return
+
+    # ---- mandatory registration gate (new users must complete profile first) ----
+    ru = ru or {}
+    if uid != ADMIN and not ru.get("registered"):
+        _free_partner_for_gate(uid)
+        if text.startswith("/"):
+            parts0 = text.split()
+            cmd0 = parts0[0].lower().lstrip("/").split("@")[0]
+            if cmd0 == "start":
+                cmd_start(uid, parts0[1] if len(parts0) > 1 else None)
+            else:
+                send(uid, "👋 Please complete your profile first — it takes 10 seconds.")
+                reg_prompt(uid)
+            return
+        if text in (BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM, BTN_SHARE, BTN_ICE):
+            send(uid, "👋 Please complete your profile first — it takes 10 seconds.")
+            reg_prompt(uid); return
+        if not text:
+            send(uid, "Please answer the question above to continue.")
+            reg_prompt(uid); return
+        reg_handle_text(uid, text); return
+
     refill(uid)
     check_daily(uid)
 
@@ -1431,6 +1540,11 @@ def handle(msg):
         elif f == "age":
             try: db.execute("UPDATE users SET age=? WHERE id=?", (int(text), uid))
             except Exception: send(uid, "Please send a number."); return
+        elif f == "country":
+            c = " ".join(text.split())[:40]
+            if len(c) < 2 or not any(ch.isalpha() for ch in c):
+                send(uid, "⚠️ Please send a valid <b>country</b> name (e.g. India)."); return
+            db.execute("UPDATE users SET country=? WHERE id=?", (c, uid))
         elif f == "about": db.execute("UPDATE users SET about=? WHERE id=?", (text[:120], uid))
         db.execute("UPDATE users SET state_data=NULL WHERE id=?", (uid,)); db.commit()
         send(uid, "✅ Profile updated."); cmd_profile(uid); return
@@ -1449,6 +1563,18 @@ def handle_cb(cb):
         send(uid, "🚫 <b>You are banned from this bot.</b>"); return
     if not bot_enabled() and uid != ADMIN:
         send(uid, "🛠 <b>Quick maintenance.</b> Please try again shortly. 🥀"); return
+
+    # ---- registration gate for callbacks ----
+    ru = ru or {}
+    if uid != ADMIN and (not ru.get("registered") or data.startswith("regg:")):
+        if data.startswith("regg:"):
+            if not ru.get("registered") and (ru.get("state_data") or "") == "reg:gender":
+                reg_gender(uid, data.split(":", 1)[1], mid)
+            return
+        _free_partner_for_gate(uid)
+        send(uid, "👋 Please complete your profile first — it takes 10 seconds.")
+        reg_prompt(uid); return
+
     refill(uid); check_daily(uid)
 
     # ---- report / ban callbacks ----
