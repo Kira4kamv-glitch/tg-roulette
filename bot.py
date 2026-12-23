@@ -1889,6 +1889,8 @@ def main():
     set_meta("bot_username", me.get("username", ""))
     log("startup: settings ...")
     threading.Thread(target=apply_settings, daemon=True).start()
+    try: purge_stale()
+    except Exception: traceback.print_exc()
     log(f"startup: tg-roulette running as @{me.get('username')}  (admin_id={ADMIN}) — polling now")
     offset = 0
     run_min = int(os.environ.get("RUN_MINUTES", "0") or 0)
