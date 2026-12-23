@@ -84,6 +84,17 @@ ensure_col("users", "coins", "INTEGER DEFAULT 0")
 ensure_col("users", "registered", "INTEGER DEFAULT 0")
 ensure_col("users", "country", "TEXT DEFAULT ''")
 
+# One-time migration: users who were already using the bot before onboarding went live
+# (23 Dec 2026 10:09:44 UTC) are grandfathered as registered so they can keep matching.
+# New users still go through the mandatory age -> gender -> country onboarding.
+ONBOARD_LAUNCH_TS = 1798020584
+if not db.execute("SELECT 1 FROM meta WHERE key='onboard_grandfather'").fetchone():
+    db.execute("UPDATE users SET registered=1 WHERE registered=0 AND created < ? "
+               "AND COALESCE(state_data,'') NOT LIKE 'reg:%'", (ONBOARD_LAUNCH_TS,))
+    db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('onboard_grandfather',?)",
+               (str(int(time.time())),))
+    db.commit()
+
 # ---------------------------------------------------------------- api
 def api(method, **params):
     for _ in range(3):
@@ -318,7 +329,32 @@ def compatible(a, b):
         return pref == "any" or pref == u(other)["gender"]
     return ok(a, b) and ok(b, a)
 
+QUEUE_TTL = 900        # drop users who stopped waiting after 15 min (avoids ghost matches)
+PAIR_TTL = 24 * 3600   # clean up abandoned chats after a day
+
+def purge_stale():
+    now = int(time.time())
+    stale = db.execute("SELECT user_id FROM queue WHERE joined < ?", (now - QUEUE_TTL,)).fetchall()
+    for r in stale:
+        x = r["user_id"]
+        db.execute("DELETE FROM queue WHERE user_id=?", (x,))
+        if u(x):
+            db.execute("UPDATE users SET state='idle' WHERE id=? AND state='queued'", (x,))
+            send(x, "⌛ <b>Search timed out</b> — tap ➡️ Next to search again.", MAIN_KB)
+    if stale: db.commit()
+    old = db.execute("SELECT a, b FROM pairs WHERE started < ?", (now - PAIR_TTL,)).fetchall()
+    for p in old:
+        a, b = p["a"], p["b"]
+        if a in (None, 0) or b in (None, 0): continue
+        ua, ub = u(a), u(b)
+        if (ua and (ua["last_seen"] or 0) > now - 3600) or (ub and (ub["last_seen"] or 0) > now - 3600):
+            continue
+        db.execute("DELETE FROM pairs WHERE a=? AND b=?", (a, b))
+        db.execute("UPDATE users SET state='idle' WHERE id IN (?,?) AND state='chatting'", (a, b))
+    db.commit()
+
 def try_match():
+    purge_stale()
     q = [r["user_id"] for r in db.execute("SELECT user_id FROM queue ORDER BY joined").fetchall()]
     if len(q) < 2: return
     used = set()
@@ -684,7 +720,7 @@ def cmd_next(uid):
     if pref in ("f", "m"):
         lines.append("")
         lines.append(f"🎯 Filter — {'❤️ Girl' if pref == 'f' else '😏 Boy'} only")
-    kb = None
+    kb = MAIN_KB
     if pref in ("f", "m"):
         kb = cb_kb([[{"text": "🎲 Match anyone", "callback_data": "pref:any"}]])
     send(uid, "\n".join(lines), kb)
