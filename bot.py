@@ -85,6 +85,8 @@ ensure_col("users", "last_daily", "INTEGER DEFAULT 0")
 ensure_col("users", "coins", "INTEGER DEFAULT 0")
 ensure_col("users", "registered", "INTEGER DEFAULT 0")
 ensure_col("users", "country", "TEXT DEFAULT ''")
+ensure_col("payments", "days", "INTEGER DEFAULT 0")
+ensure_col("payments", "currency", "TEXT DEFAULT ''")
 
 # One-time migration: users who were already using the bot before onboarding went live
 # (23 Dec 2026 10:09:44 UTC) are grandfathered as registered so they can keep matching.
@@ -302,10 +304,11 @@ def end_pair(uid):
     return p
 
 def grant_premium(user_id, days, by=None):
-    """Grant premium; notify admin + user. Returns success bool."""
+    """Grant/extend premium; notify admin + user. Returns success bool."""
     if not u(user_id):
         db.execute("INSERT INTO users(id,created) VALUES(?,?)", (user_id, int(time.time()))); db.commit()
-    until = int(time.time()) + days * 86400
+    r = u(user_id)
+    until = max(int(time.time()), r["premium_until"] or 0) + days * 86400
     db.execute("UPDATE users SET premium_until=? WHERE id=?", (until, user_id)); db.commit()
     when = time.strftime("%Y-%m-%d", time.localtime(until))
     send(user_id, f"🎉 <b>Premium activated!</b>\n\n✅ Status: <b>Active</b>\n📅 Expires: <b>{when}</b> ({days} days)\n\n"
@@ -617,35 +620,62 @@ def profile_text_kb(uid):
                 [{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
     return txt, kb
 
+LEGENDARY_DAYS = 3650          # 10 years — effectively lifetime
+
+# Plan tables: callback_data -> duration + price (exact labels per Premium menu spec)
+PREMIUM_UPI_PLANS = {
+    "upi_7d":        {"days": 7,              "amount": 199,  "text": "₹199 — 7 days"},
+    "upi_30d":       {"days": 30,             "amount": 499,  "text": "₹499 — 30 days"},
+    "upi_90d":       {"days": 90,             "amount": 999,  "text": "₹999 — 90 days"},
+    "upi_legendary": {"days": LEGENDARY_DAYS, "amount": 1950, "text": "👑 ₹1950 — Legendary"},
+}
+PREMIUM_STARS_PLANS = {
+    "stars_7d":        {"days": 7,              "stars": 120,  "text": "⭐ 120 Stars — 7 days"},
+    "stars_30d":       {"days": 30,             "stars": 300,  "text": "⭐ 300 Stars — 30 days"},
+    "stars_90d":       {"days": 90,             "stars": 600,  "text": "⭐ 600 Stars — 90 days"},
+    "stars_legendary": {"days": LEGENDARY_DAYS, "stars": 1500, "text": "👑 1500 Stars — Legendary"},
+}
+
+def _prem_emoji(meta_key, fallback):
+    """Use the owner's custom Telegram emoji id when available, else the standard emoji."""
+    cid = (get_meta(meta_key) or "").strip()
+    if cid and cid.isdigit():
+        return f'<tg-emoji emoji-id="{cid}">{fallback}</tg-emoji>'
+    return fallback
+
 def premium_text_kb(uid):
+    """Screen 1 — Main Premium Menu."""
+    check = _prem_emoji("icon_check", "☑️")
+    girl  = _prem_emoji("icon_girl", "👩")
+    boy   = _prem_emoji("icon_boy", "👨")
     if is_premium(uid):
-        t = time.strftime("%Y-%m-%d", time.localtime(u(uid)["premium_until"]))
-        txt = ("⭐ <b>PREMIUM</b> ⭐\n"
-               "━━━━━━━━━━━━━━━\n\n"
-               f"Status: {status_line(uid)}\n"
-               f"📅 Expires: <b>{t}</b>\n\n"
-               "Choose who you meet 👇")
-        kb = cb_kb([[{"text": "❤️ Find Girl", "callback_data": "gf"},
-                    {"text": "😏 Find Boy", "callback_data": "gb"}],
-                   [{"text": "🎲 Any", "callback_data": "pref:any"}],
-                   [{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
-        return txt, kb
-    txt = ("⭐ <b>PREMIUM</b> ⭐\n"
-           "━━━━━━━━━━━━━━━\n\n"
-           f"Status: {status_line(uid)}\n\n"
-           "<b>💎 Benefits</b>\n"
-           "🎯 <b>Gender filter</b> — Find Girl / Find Boy\n"
-           "♾ <b>Unlimited searches</b>\n"
-           "📷 <b>All media types</b> (photo, voice, video…)\n"
-           "⚡ <b>Priority matching</b> — skip the queue\n"
-           "🏅 <b>Premium badge</b> on your profile\n\n"
-           "━━━━━━━━━━━━━━━\n"
-           f"💳 <b>₹{CFG['premium_price']}</b> / {CFG['premium_days']} days\n\n"
-           "Pay via UPI, then tap <b>I've paid</b>.")
-    kb = cb_kb([[{"text": "💳 Show UPI QR", "callback_data": "prem:qr"},
-                 {"text": "✅ I've paid", "callback_data": "prem:paid"}],
-                [{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
+        exp = time.strftime("%Y-%m-%d", time.localtime(u(uid)["premium_until"]))
+        status = f"Status: ✅ Active — expires {exp}"
+    else:
+        status = "Status: ❌ Not active"
+    txt = (f"{check} <b>Premium Benefits</b>\n\n"
+           f"• {girl} Find Girl / {boy} Find Boy: search by gender\n"
+           "• 🔍 150 daily searches (free: 50)\n"
+           "• 🚫 /block, /unblock: block up to 30 users\n"
+           "• 🗑️ /del: delete your sent messages\n"
+           f"• {check} Premium badge shown to your partners\n\n"
+           f"{status}\n\n"
+           "Choose your payment method:")
+    kb = cb_kb([[{"text": "🇮🇳 Indian Users", "callback_data": "pay_india"},
+                 {"text": "🌐 Foreign Users", "callback_data": "pay_foreign"}]])
     return txt, kb
+
+def premium_india_text_kb():
+    """Screen 2 — Indian Users (UPI QR plans)."""
+    rows = [[{"text": p["text"], "callback_data": key}] for key, p in PREMIUM_UPI_PLANS.items()]
+    rows.append([{"text": "↩️ Back", "callback_data": "premium_menu"}])
+    return "🇮🇳 <b>Choose a plan</b> (pay via UPI QR):", cb_kb(rows)
+
+def premium_foreign_text_kb():
+    """Screen 3 — Foreign Users (Telegram Stars plans)."""
+    rows = [[{"text": p["text"], "callback_data": key}] for key, p in PREMIUM_STARS_PLANS.items()]
+    rows.append([{"text": "↩️ Back", "callback_data": "premium_menu"}])
+    return "🌐 <b>Choose a plan</b> (pay with Telegram Stars):", cb_kb(rows)
 
 def invite_text_kb(uid):
     r = u(uid)
@@ -818,14 +848,17 @@ PROFILE_PROMPT = {"nick": "Please send your nickname (max 20 chars).",
 def cmd_premium(uid):
     txt, kb = premium_text_kb(uid); send(uid, txt, kb)
 
-def make_upi_qr(path):
+def make_upi_qr(path, amount=None):
     """Generate a scannable UPI QR from the configured upi_id."""
     import qrcode
     upi = f"upi://pay?pa={CFG['upi_id']}&pn=Find%20Someone%20Special&cu=INR"
+    if amount:
+        upi += f"&am={int(amount)}"
     qrcode.make(upi).save(path)
     return path
 
 def send_qr(uid):
+    """Legacy generic UPI QR (used by old premium messages)."""
     qr = CFG.get("upi_qr")
     if not (qr and os.path.exists(qr)):           # cloud has no image file -> build one
         qr = None
@@ -841,6 +874,118 @@ def send_qr(uid):
     else:
         send(uid, "<i>(QR unavailable — pay to the UPI ID above.)</i>")
     send(uid, "After paying, tap 👇", cb_kb([[{"text": "✅ I've paid", "callback_data": "prem:paid"}]]))
+
+def send_upi_plan(uid, plan_key, mid):
+    """Indian plan tap: show plan payment details in the same menu message + send its UPI QR."""
+    plan = PREMIUM_UPI_PLANS.get(plan_key)
+    if not plan: return
+    upi_id = CFG.get("upi_id", "") or "—"
+    txt = ("🇮🇳 <b>Pay via UPI</b>\n\n"
+           f"Plan: <b>{plan['text']}</b>\n"
+           f"Amount: <b>₹{plan['amount']}</b>\n"
+           f"UPI ID: <code>{html.escape(upi_id)}</code>\n\n"
+           "1. Scan the QR below (or pay to the UPI ID)\n"
+           "2. After paying, tap <b>✅ I've paid</b>")
+    kb = cb_kb([[{"text": "✅ I've paid", "callback_data": f"prem:paid:{plan_key}"}],
+                [{"text": "↩️ Back", "callback_data": "pay_india"}]])
+    edit(uid, mid, txt, kb)
+    qr = None
+    if CFG.get("upi_id"):
+        try:
+            qr = make_upi_qr(os.path.expanduser(f"~/.config/tg-roulette/upi_{plan_key}.png"), plan["amount"])
+        except Exception:
+            traceback.print_exc()
+    sent = None
+    if qr and os.path.exists(qr):
+        sent = send_photo(uid, qr, caption=f"📲 Scan to pay <b>₹{plan['amount']}</b> to <code>{html.escape(upi_id)}</code>")
+    if not sent:
+        send(uid, "⚠️ QR unavailable — pay to the UPI ID shown above.")
+
+def claim_upi_payment(uid, plan_key):
+    """User tapped I've paid for a specific UPI plan -> pending payment for admin approval."""
+    plan = PREMIUM_UPI_PLANS.get(plan_key)
+    if not plan: return
+    if db.execute("SELECT 1 FROM payments WHERE user_id=? AND status='pending'", (uid,)).fetchone():
+        send(uid, "⏳ <b>Payment already pending</b>\n\nYour previous payment is waiting for admin approval.")
+        return
+    now = int(time.time())
+    db.execute("INSERT INTO payments(user_id,method,ref,amount,status,ts,days,currency) VALUES(?,?,?,?,?,?,?,?)",
+               (uid, "upi", plan_key, plan["amount"], "pending", now, plan["days"], "INR")); db.commit()
+    send(uid, f"✅ <b>Payment claim sent</b>\n\n"
+              f"Plan: <b>{plan['text']}</b>\n"
+              f"💵 Amount: <b>₹{plan['amount']}</b>\n\n"
+              "Send the UPI reference / UTR number (or a screenshot) to confirm.")
+    if ADMIN:
+        send(ADMIN, f"💰 <b>Payment claimed</b>\n\n"
+                    f"👤 {html.escape(display(uid))}\n🆔 <code>{uid}</code>\n"
+                    f"🎁 Plan: <b>{plan['text']}</b>\n"
+                    f"💵 ₹{plan['amount']} · 📅 {plan['days']} days\n\n"
+                    "Approve to activate Premium:",
+             cb_kb([[{"text": "✅ Approve Premium", "callback_data": f"approve:{uid}"}],
+                    [{"text": "❌ Reject", "callback_data": f"reject:{uid}"}]]))
+
+def send_stars_invoice(uid, plan_key):
+    """Foreign plan tap: send a Telegram Stars (XTR) invoice for the chosen plan."""
+    plan = PREMIUM_STARS_PLANS.get(plan_key)
+    if not plan: return
+    payload = f"premium_stars:{uid}:{plan_key}"
+    title = "Premium — Legendary" if plan_key.endswith("legendary") else f"Premium — {plan['days']} days"
+    res = api("sendInvoice", chat_id=uid,
+              title=title,
+              description=(f"{plan['days']} days of Premium access — gender filter, "
+                           "150 daily searches, up to 30 blocks, /del and Premium badge."),
+              payload=payload,
+              provider_token="",
+              currency="XTR",
+              start_parameter="premium",
+              prices=[{"label": plan["text"], "amount": plan["stars"]}])
+    if not res:
+        send(uid, "⚠️ Could not open Telegram Stars checkout. Please try again, or use 🇮🇳 Indian Users (UPI).")
+
+def handle_pre_checkout(q):
+    """Answer Telegram's pre-checkout query (must reply quickly to allow Stars payment)."""
+    ok = False
+    if q.get("currency") == "XTR":
+        parts = (q.get("invoice_payload") or "").split(":")
+        if len(parts) == 3 and parts[0] == "premium_stars":
+            plan = PREMIUM_STARS_PLANS.get(parts[2])
+            try: uid = int(parts[1])
+            except Exception: uid = None
+            if plan and uid == (q.get("from") or {}).get("id") and q.get("total_amount") == plan["stars"]:
+                ok = True
+    params = {"pre_checkout_query_id": q.get("id"), "ok": ok}
+    if not ok:
+        params["error_message"] = "This invoice is invalid or expired. Please open /premium and try again."
+    api("answerPreCheckoutQuery", **params)
+
+def handle_successful_payment(uid, spp):
+    """Activate the Stars plan after Telegram confirms payment; log it for the admin."""
+    payload = spp.get("invoice_payload") or ""
+    parts = payload.split(":")
+    plan = PREMIUM_STARS_PLANS.get(parts[2]) if len(parts) == 3 and parts[0] == "premium_stars" else None
+    try: payload_uid = int(parts[1]) if len(parts) == 3 else None
+    except Exception: payload_uid = None
+    total = spp.get("total_amount")
+    charge = spp.get("telegram_payment_charge_id") or ""
+    if not plan or payload_uid != uid or spp.get("currency") != "XTR" or total != plan["stars"]:
+        if ADMIN:
+            send(ADMIN, "⚠️ <b>Unrecognised Stars payment</b>\n\n"
+                        f"👤 <code>{uid}</code>\n"
+                        f"🧾 <code>{html.escape(payload)}</code> · {html.escape(str(spp.get('currency')))} {html.escape(str(total))}\n"
+                        f"🔖 <code>{html.escape(charge)}</code>")
+        return
+    if charge and db.execute("SELECT 1 FROM payments WHERE ref=?", (charge,)).fetchone():
+        return
+    now = int(time.time())
+    db.execute("INSERT INTO payments(user_id,method,ref,amount,status,ts,days,currency) VALUES(?,?,?,?,?,?,?,?)",
+               (uid, "stars", charge, total, "approved", now, plan["days"], "XTR")); db.commit()
+    add_premium_days(uid, plan["days"])
+    if ADMIN:
+        send(ADMIN, "⭐ <b>Telegram Stars payment received</b>\n\n"
+                    f"👤 {html.escape(display(uid))} · <code>{uid}</code>\n"
+                    f"🎁 Plan: <b>{plan['text']}</b>\n"
+                    f"⭐ Paid: <b>{total} Stars</b> · 📅 {plan['days']} days\n"
+                    f"🔖 <code>{html.escape(charge)}</code>")
 
 def cmd_invite(uid):
     txt, kb = invite_text_kb(uid); send(uid, txt, kb)
@@ -1154,7 +1299,7 @@ def cmd_stats(uid, mid=None):
     total    = one("SELECT COUNT(*) FROM users")
     prem     = one("SELECT COUNT(*) FROM users WHERE premium_until > ?", now)
     paid     = one("SELECT COUNT(DISTINCT user_id) FROM payments WHERE status='approved'")
-    revenue  = one("SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='approved'")
+    revenue  = one("SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='approved' AND method!='stars'")
     pending  = one("SELECT COUNT(*) FROM payments WHERE status='pending'")
     premreqs = one("SELECT COUNT(*) FROM prem_requests WHERE status='pending'")
     openrep  = one("SELECT COUNT(*) FROM reports WHERE status='open'")
@@ -1299,8 +1444,11 @@ def premium_view(uid, target, mid=None):
     now = int(time.time())
     until = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["premium_until"])) if r["premium_until"] else "—"
     days = max(0, int((r["premium_until"] - now) // 86400))
-    paid = db.execute("SELECT COUNT(*), COALESCE(SUM(amount),0) FROM payments "
-                      "WHERE user_id=? AND status='approved'", (target,)).fetchone()
+    paid = db.execute("SELECT COALESCE(SUM(CASE WHEN method!='stars' THEN 1 ELSE 0 END),0), "
+                      "COALESCE(SUM(CASE WHEN method!='stars' THEN amount ELSE 0 END),0) "
+                      "FROM payments WHERE user_id=? AND status='approved'", (target,)).fetchone()
+    stars = db.execute("SELECT COUNT(*), COALESCE(SUM(amount),0) FROM payments "
+                       "WHERE user_id=? AND status='approved' AND method='stars'", (target,)).fetchone()
     last = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last_seen"])) if r["last_seen"] else "—"
     joined = time.strftime("%Y-%m-%d", time.localtime(r["created"])) if r["created"] else "—"
     g = {"m": "♂ male", "f": "♀ female", "o": "other"}.get(r["gender"], "—")
@@ -1311,7 +1459,8 @@ def premium_view(uid, target, mid=None):
            f"📝 <i>{html.escape(r['about'] or '—')}</i>\n\n"
            f"⭐ Premium until: <b>{until}</b> ({days}d left)\n"
            f"💳 Approved payments: <b>{paid[0]}</b> · ₹{paid[1]}\n"
-           f"🎁 Invites: <b>{r['invites']}</b> · 🔎 Searches: <b>{r['searches']}</b>\n"
+           + (f"⭐ Stars payments: <b>{stars[0]}</b> · ⭐{stars[1]}\n" if stars[0] else "")
+           + f"🎁 Invites: <b>{r['invites']}</b> · 🔎 Searches: <b>{r['searches']}</b>\n"
            f"🕒 Last seen: {last}\n"
            f"📅 Joined: {joined}\n"
            f"🛡 Status: {'banned' if r['banned'] else 'active'}")
@@ -1364,8 +1513,11 @@ def cmd_pending(uid, mid=None):
     for r in rows[:10]:
         when = time.strftime("%d %b %H:%M", time.localtime(r["ts"]))
         nm = html.escape(r["nickname"] or "Stranger")
+        days = r["days"] or CFG["premium_days"]
+        plan = PREMIUM_UPI_PLANS.get(r["ref"] or "", {}).get("text")
         lines.append(f"👤 <b>{nm}</b>  ·  🆔 <code>{r['user_id']}</code>\n"
-                     f"     💵 ₹{r['amount']}  ·  🕒 {when}")
+                     f"     💵 ₹{r['amount']}  ·  📅 {days} days"
+                     + (f"  ·  {plan}" if plan else "") + f"  ·  🕒 {when}")
         kb.append([{"text": f"✅ Approve {nm}", "callback_data": f"approve:{r['user_id']}"},
                    {"text": "❌ Reject", "callback_data": f"reject:{r['user_id']}"}])
     if len(rows) > 10:
@@ -1512,6 +1664,8 @@ def relay(uid, msg):
 def handle(msg):
     uid = msg["from"]["id"]; text = (msg.get("text") or "").strip()
     ensure_user(msg["from"]); touch(uid)
+    if msg.get("successful_payment"):
+        handle_successful_payment(uid, msg["successful_payment"]); return
     ru = u(uid)
     if ru and ru["banned"] and uid != ADMIN:           # banned users are blocked
         send(uid, "🚫 <b>You are banned from this bot.</b>")
@@ -1764,8 +1918,11 @@ def handle_cb(cb):
             answer_cb(cb["id"], "Admin only"); return
         target = int(data.split(":", 1)[1])
         if data.startswith("approve"):
+            pay = db.execute("SELECT * FROM payments WHERE user_id=? AND status='pending' ORDER BY id DESC LIMIT 1",
+                             (target,)).fetchone()
+            days = (pay["days"] if pay and pay["days"] else CFG["premium_days"])
             db.execute("UPDATE payments SET status='approved' WHERE user_id=? AND status='pending'", (target,)); db.commit()
-            grant_premium(target, CFG["premium_days"], by=ADMIN)
+            grant_premium(target, days, by=ADMIN)
         else:
             db.execute("UPDATE payments SET status='rejected' WHERE user_id=? AND status='pending'", (target,)); db.commit()
             send(target, "❌ Your payment could not be verified. Please contact support.")
@@ -1844,6 +2001,12 @@ def handle_cb(cb):
         t, k = profile_text_kb(uid); edit(uid, mid, t, k); return
     if data == "menu:premium":
         t, k = premium_text_kb(uid); edit(uid, mid, t, k); return
+    if data == "premium_menu":
+        t, k = premium_text_kb(uid); edit(uid, mid, t, k); return
+    if data == "pay_india":
+        t, k = premium_india_text_kb(); edit(uid, mid, t, k); return
+    if data == "pay_foreign":
+        t, k = premium_foreign_text_kb(); edit(uid, mid, t, k); return
     if data == "menu:invite":
         t, k = invite_text_kb(uid); edit(uid, mid, t, k); return
     if data == "menu:media":
@@ -1883,14 +2046,22 @@ def handle_cb(cb):
 
     # ---- premium payment ----
     if data == "prem:qr": send_qr(uid); return
-    if data == "prem:paid":
-        db.execute("INSERT INTO payments(user_id,method,amount,status,ts) VALUES(?,?,?,?,?)",
-                   (uid, "upi", CFG["premium_price"], "pending", int(time.time()))); db.commit()
+    if data in PREMIUM_UPI_PLANS:
+        send_upi_plan(uid, data, mid); return
+    if data in PREMIUM_STARS_PLANS:
+        send_stars_invoice(uid, data); return
+    if data.startswith("prem:paid:"):
+        claim_upi_payment(uid, data.split(":", 2)[2]); return
+    if data == "prem:paid":                            # legacy old-menu claim
+        if db.execute("SELECT 1 FROM payments WHERE user_id=? AND status='pending'", (uid,)).fetchone():
+            send(uid, "⏳ <b>Payment already pending</b>\n\nYour previous payment is waiting for admin approval."); return
+        db.execute("INSERT INTO payments(user_id,method,amount,status,ts,days,currency) VALUES(?,?,?,?,?,?,?)",
+                   (uid, "upi", CFG["premium_price"], "pending", int(time.time()), CFG["premium_days"], "INR")); db.commit()
         send(uid, "✅ <b>Thanks!</b>\nSend the UPI reference / UTR number (or a screenshot) to confirm.")
         if ADMIN:
             send(ADMIN, f"💰 <b>Payment claimed</b>\n\n"
-                        f"👤 {display(uid)}\n🆔 <code>{uid}</code>\n"
-                        f"💵 ₹{CFG['premium_price']}\n\nApprove to activate:",
+                        f"👤 {html.escape(display(uid))}\n🆔 <code>{uid}</code>\n"
+                        f"💵 ₹{CFG['premium_price']} · 📅 {CFG['premium_days']} days\n\nApprove to activate:",
                  cb_kb([[{"text": "✅ Approve Premium", "callback_data": f"approve:{uid}"}],
                         [{"text": "❌ Reject", "callback_data": f"reject:{uid}"}]]))
         return
@@ -1998,6 +2169,7 @@ def main():
                         if "message" in x: handle(x["message"])
                         elif "channel_post" in x: handle_channel_post(x["channel_post"])
                         elif "callback_query" in x: handle_cb(x["callback_query"])
+                        elif "pre_checkout_query" in x: handle_pre_checkout(x["pre_checkout_query"])
                     except Exception:
                         traceback.print_exc()
             try_match()      # runs every poll tick so matching + stale purge fire without new messages
