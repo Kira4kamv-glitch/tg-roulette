@@ -320,13 +320,18 @@ def wants_girl(uid):
     r = u(uid)
     return bool(r and not is_premium(uid) and r["since_girl"] >= boys_before_girl(r))
 
-def compatible(a, b):
+FILTER_GRACE = 60      # a premium gender filter waits this long for a match, then falls back to anyone
+
+def compatible(a, b, joined=None, relax=False):
     if db.execute("SELECT 1 FROM blocks WHERE owner=? AND blocked=?", (a, b)).fetchone(): return False
     if db.execute("SELECT 1 FROM blocks WHERE owner=? AND blocked=?", (b, a)).fetchone(): return False
+    now = int(time.time())
     def ok(pref_uid, other):
         if not is_premium(pref_uid): return True              # free = always random
         pref = get_pref(pref_uid)
-        return pref == "any" or pref == u(other)["gender"]
+        if pref == "any" or pref == u(other)["gender"]: return True
+        # relax: waive the gender filter only after it has waited FILTER_GRACE seconds
+        return bool(relax and joined is not None and joined.get(pref_uid, now) <= now - FILTER_GRACE)
     return ok(a, b) and ok(b, a)
 
 QUEUE_TTL = 900        # drop users who stopped waiting after 15 min (avoids ghost matches)
@@ -353,9 +358,21 @@ def purge_stale():
         db.execute("UPDATE users SET state='idle' WHERE id IN (?,?) AND state='chatting'", (a, b))
     db.commit()
 
+def _notify_relaxed(a, b):
+    """Tell a premium user their gender filter was waived for this match."""
+    for x, y in ((a, b), (b, a)):
+        if not is_premium(x): continue
+        pref = get_pref(x)
+        if pref in ("f", "m") and u(y)["gender"] != pref:
+            want = "girl" if pref == "f" else "boy"
+            send(x, f"⏳ <b>No {want} was free right now</b>\n\n"
+                    "Connected you with a random partner instead — your filter stays saved for your next search.")
+
 def try_match():
     purge_stale()
-    q = [r["user_id"] for r in db.execute("SELECT user_id FROM queue ORDER BY joined").fetchall()]
+    rows = db.execute("SELECT user_id, joined FROM queue ORDER BY joined").fetchall()
+    q = [r["user_id"] for r in rows]
+    joined = {r["user_id"]: r["joined"] for r in rows}
     if len(q) < 2: return
     used = set()
     for a in q:                                                # pass 1: placement boost
@@ -364,12 +381,18 @@ def try_match():
             if b == a or b in used or not u(b): continue
             if u(b)["gender"] == "f" and compatible(a, b):
                 pair(a, b); used.add(a); used.add(b); break
-    for i, a in enumerate(q):                                  # pass 2: greedy
+    for i, a in enumerate(q):                                  # pass 2: strict (filter respected)
         if a in used or not u(a): continue
         for b in q[i + 1:]:
             if b in used or not u(b): continue
             if compatible(a, b):
                 pair(a, b); used.add(a); used.add(b); break
+    for i, a in enumerate(q):                                  # pass 3: filter has waited long enough -> anyone
+        if a in used or not u(a): continue
+        for b in q[i + 1:]:
+            if b in used or not u(b): continue
+            if compatible(a, b, joined=joined, relax=True):
+                pair(a, b); used.add(a); used.add(b); _notify_relaxed(a, b); break
 
 def pair(a, b):
     db.execute("DELETE FROM queue WHERE user_id IN (?,?)", (a, b))
@@ -717,6 +740,7 @@ def cmd_next(uid):
     if pref in ("f", "m"):
         lines.append("")
         lines.append(f"🎯 Filter — {'❤️ Girl' if pref == 'f' else '😏 Boy'} only")
+        lines.append(f"⏳ <i>No match in {FILTER_GRACE}s — you'll be connected with anyone.</i>")
     kb = MAIN_KB
     if pref in ("f", "m"):
         kb = cb_kb([[{"text": "🎲 Match anyone", "callback_data": "pref:any"}]])
@@ -1095,6 +1119,8 @@ def cmd_stats(uid, mid=None):
     banned   = one("SELECT COUNT(*) FROM users WHERE banned=1")
     chatting = one("SELECT COUNT(*) FROM users WHERE state='chatting'")
     searching= one("SELECT COUNT(*) FROM queue")
+    filtered = one("SELECT COUNT(*) FROM queue q JOIN users u ON u.id=q.user_id JOIN meta m ON m.key='pref_'||q.user_id "
+                   "WHERE u.premium_until > ? AND m.value IN ('f','m')", now)
     online5  = one("SELECT COUNT(*) FROM users WHERE last_seen > ?", now - 300)
     online15 = one("SELECT COUNT(*) FROM users WHERE last_seen > ?", now - 900)
     online60 = one("SELECT COUNT(*) FROM users WHERE last_seen > ?", now - 3600)
@@ -1106,7 +1132,8 @@ def cmd_stats(uid, mid=None):
            f"🆕 New: <b>{new24}</b> (24h) · <b>{new7}</b> (7d)\n\n"
            f"🟢 <b>Online now:</b> {online5}\n"
            f"     15 min: {online15} · 1 h: {online60}\n"
-           f"💬 <b>In chat:</b> {chatting}  ·  🔎 Searching: {searching}\n\n"
+           f"💬 <b>In chat:</b> {chatting}  ·  🔎 Searching: {searching}"
+           + (f" (🎯 {filtered} waiting on gender filter)" if filtered else "") + "\n\n"
            f"⭐ <b>Premium active:</b> {prem}\n"
            f"💳 <b>Paid users:</b> {paid}  ·  💰 <b>₹{revenue}</b> earned\n"
            f"⏳ Pending payments: <b>{pending}</b>\n"
@@ -1891,7 +1918,7 @@ def main():
         if deadline and time.time() > deadline:
             print("run window reached — exiting for handoff"); db.commit(); return
         try:
-            upd = api("getUpdates", offset=offset, timeout=30)
+            upd = api("getUpdates", offset=offset, timeout=5)
             if upd:
                 for x in upd:
                     offset = x["update_id"] + 1
@@ -1901,7 +1928,7 @@ def main():
                         elif "callback_query" in x: handle_cb(x["callback_query"])
                     except Exception:
                         traceback.print_exc()
-                try_match()
+            try_match()      # runs every poll tick so grace timers and stale purges fire without new messages
         except KeyboardInterrupt:
             print("bye"); return
         except Exception:
