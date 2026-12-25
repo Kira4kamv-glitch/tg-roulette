@@ -620,7 +620,7 @@ def profile_text_kb(uid):
                 [{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
     return txt, kb
 
-LEGENDARY_DAYS = 3650          # 10 years — effectively lifetime
+LEGENDARY_DAYS = 365            # 1 year (owner: "legendary means one year")
 
 # Plan tables: callback_data -> duration + price (exact labels per Premium menu spec)
 PREMIUM_UPI_PLANS = {
