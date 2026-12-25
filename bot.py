@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY AUTOINCREMENT, reporte
 CREATE TABLE IF NOT EXISTS reconnects(from_id INTEGER, to_id INTEGER, ts INTEGER,
   status TEXT DEFAULT 'pending', PRIMARY KEY(from_id, to_id));
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS prem_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+  kind TEXT, days INTEGER, status TEXT DEFAULT 'pending', ts INTEGER);
 """)
 db.commit()
 
@@ -312,6 +314,65 @@ def grant_premium(user_id, days, by=None):
         send(by, f"✅ Premium granted to <code>{user_id}</code> for {days} days (until {when}).")
     return True
 
+# ---- reward requests: auto rewards need ADMIN approval before Premium is activated ----
+REQ_KINDS = {"invite": "🎁 Invite milestone", "streak7": "🔥 7-day streak", "coins": "🪙 Coins redemption"}
+
+def add_premium_days(user_id, days):
+    """Extend (or start) Premium by days from now/later expiry and notify the user."""
+    if not u(user_id):
+        db.execute("INSERT INTO users(id,created) VALUES(?,?)", (user_id, int(time.time()))); db.commit()
+    r = u(user_id); now = int(time.time())
+    until = max(now, r["premium_until"] or 0) + days * 86400
+    db.execute("UPDATE users SET premium_until=? WHERE id=?", (until, user_id)); db.commit()
+    when = time.strftime("%Y-%m-%d", time.localtime(until))
+    send(user_id, f"🎉 <b>Premium activated!</b>\n\n✅ Status: <b>Active</b>\n📅 Expires: <b>{when}</b> (+{days} day)\n\n"
+                  "Tap 🎯 /filter or the <b>❤️ Find Girl</b> / <b>😏 Find Boy</b> buttons to choose who you meet.", MAIN_KB)
+    return when
+
+def request_premium(uid, days, kind, user_note, admin_extra=""):
+    """Create a pending Premium reward request; never activates Premium without admin approval."""
+    if pending_prem_request(uid, kind): return None
+    now = int(time.time())
+    db.execute("INSERT INTO prem_requests(user_id,kind,days,status,ts) VALUES(?,?,?,'pending',?)",
+               (uid, kind, days, now)); db.commit()
+    rid = db.execute("SELECT last_insert_rowid() i").fetchone()["i"]
+    send(uid, f"⏳ <b>Premium request sent</b>\n\n{user_note}\n"
+              f"🕒 Waiting for admin approval.")
+    send(ADMIN, f"⭐ <b>Premium request #{rid}</b> | {REQ_KINDS.get(kind, kind)}\n\n"
+                f"👤 {html.escape(display(uid))} · <code>{uid}</code>\n"
+                f"🎁 Reward: <b>{days} day(s) Premium</b>{admin_extra}\n"
+                f"🕒 {time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}\n\n"
+                "Approve to activate Premium, or reject to decline:",
+         cb_kb([[{"text": "✅ Approve", "callback_data": f"preqok:{rid}"},
+                 {"text": "❌ Reject", "callback_data": f"preqno:{rid}"}]]))
+    return rid
+
+def pending_prem_request(uid, kind=None):
+    if kind:
+        return db.execute("SELECT * FROM prem_requests WHERE user_id=? AND kind=? AND status='pending'",
+                          (uid, kind)).fetchone()
+    return db.execute("SELECT * FROM prem_requests WHERE user_id=? AND status='pending'", (uid,)).fetchone()
+
+def cmd_premreqs(uid, mid=None):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    rows = db.execute("SELECT * FROM prem_requests WHERE status='pending' ORDER BY ts").fetchall()
+    if not rows:
+        t = "✅ <b>No pending Premium reward requests.</b>"
+        edit(uid, mid, t) if mid else send(uid, t); return
+    lines = [f"⭐ <b>PENDING PREMIUM REQUESTS — {len(rows)}</b>", "━━━━━━━━━━━━━━━"]
+    kb = []
+    for r in rows[:15]:
+        when = time.strftime("%d %b %H:%M", time.localtime(r["ts"]))
+        lines.append(f"#{r['id']} · {REQ_KINDS.get(r['kind'], r['kind'])}\n"
+                     f"   👤 {html.escape(display(r['user_id']))} · <code>{r['user_id']}</code>\n"
+                     f"   🎁 {r['days']} day(s)  ·  🕒 {when}")
+        kb.append([{"text": f"✅ Approve #{r['id']}", "callback_data": f"preqok:{r['id']}"},
+                   {"text": f"❌ Reject #{r['id']}", "callback_data": f"preqno:{r['id']}"}])
+    kb.append([{"text": "🔄 Refresh", "callback_data": "premreqs:open"}])
+    txt = "\n".join(lines)
+    edit(uid, mid, txt, cb_kb(kb)) if mid else send(uid, txt, cb_kb(kb))
+
 # ---------------------------------------------------------------- placement boost
 BOOST_SCHEDULE = [5, 9]   # fresh user gets a female partner after 5 males, then 9 more, then every 10
 def boys_before_girl(r):
@@ -320,18 +381,13 @@ def wants_girl(uid):
     r = u(uid)
     return bool(r and not is_premium(uid) and r["since_girl"] >= boys_before_girl(r))
 
-FILTER_GRACE = 60      # a premium gender filter waits this long for a match, then falls back to anyone
-
-def compatible(a, b, joined=None, relax=False):
+def compatible(a, b):
     if db.execute("SELECT 1 FROM blocks WHERE owner=? AND blocked=?", (a, b)).fetchone(): return False
     if db.execute("SELECT 1 FROM blocks WHERE owner=? AND blocked=?", (b, a)).fetchone(): return False
-    now = int(time.time())
     def ok(pref_uid, other):
         if not is_premium(pref_uid): return True              # free = always random
         pref = get_pref(pref_uid)
-        if pref == "any" or pref == u(other)["gender"]: return True
-        # relax: waive the gender filter only after it has waited FILTER_GRACE seconds
-        return bool(relax and joined is not None and joined.get(pref_uid, now) <= now - FILTER_GRACE)
+        return pref == "any" or pref == u(other)["gender"]
     return ok(a, b) and ok(b, a)
 
 QUEUE_TTL = 900        # drop users who stopped waiting after 15 min (avoids ghost matches)
@@ -358,21 +414,9 @@ def purge_stale():
         db.execute("UPDATE users SET state='idle' WHERE id IN (?,?) AND state='chatting'", (a, b))
     db.commit()
 
-def _notify_relaxed(a, b):
-    """Tell a premium user their gender filter was waived for this match."""
-    for x, y in ((a, b), (b, a)):
-        if not is_premium(x): continue
-        pref = get_pref(x)
-        if pref in ("f", "m") and u(y)["gender"] != pref:
-            want = "girl" if pref == "f" else "boy"
-            send(x, f"⏳ <b>No {want} was free right now</b>\n\n"
-                    "Connected you with a random partner instead — your filter stays saved for your next search.")
-
 def try_match():
     purge_stale()
-    rows = db.execute("SELECT user_id, joined FROM queue ORDER BY joined").fetchall()
-    q = [r["user_id"] for r in rows]
-    joined = {r["user_id"]: r["joined"] for r in rows}
+    q = [r["user_id"] for r in db.execute("SELECT user_id FROM queue ORDER BY joined").fetchall()]
     if len(q) < 2: return
     used = set()
     for a in q:                                                # pass 1: placement boost
@@ -381,18 +425,12 @@ def try_match():
             if b == a or b in used or not u(b): continue
             if u(b)["gender"] == "f" and compatible(a, b):
                 pair(a, b); used.add(a); used.add(b); break
-    for i, a in enumerate(q):                                  # pass 2: strict (filter respected)
+    for i, a in enumerate(q):                                  # pass 2: greedy (gender filter strict)
         if a in used or not u(a): continue
         for b in q[i + 1:]:
             if b in used or not u(b): continue
             if compatible(a, b):
                 pair(a, b); used.add(a); used.add(b); break
-    for i, a in enumerate(q):                                  # pass 3: filter has waited long enough -> anyone
-        if a in used or not u(a): continue
-        for b in q[i + 1:]:
-            if b in used or not u(b): continue
-            if compatible(a, b, joined=joined, relax=True):
-                pair(a, b); used.add(a); used.add(b); _notify_relaxed(a, b); break
 
 def pair(a, b):
     db.execute("DELETE FROM queue WHERE user_id IN (?,?)", (a, b))
@@ -413,7 +451,7 @@ def pair(a, b):
                 "/stop — end the dialogue\n"
                 "/link — share your telegram profile\n"
                 "/profile — complete your profile and max your chance to connect with opposite gender\n"
-                "/invite — invite 5 people to get premium for free" + shared_line, MAIN_KB)
+                "/invite — invite 5 people to request Premium (admin approval)" + shared_line, MAIN_KB)
 
 # ---------------------------------------------------------------- keyboards
 BTN_GIRL, BTN_BOY, BTN_NEXT, BTN_STOP, BTN_PROF, BTN_PREM, BTN_SHARE = \
@@ -614,9 +652,9 @@ def invite_text_kb(uid):
     txt = ("🎁 <b>Invite Friends</b>\n"
            "━━━━━━━━━━━━━━━\n\n"
            f"Each friend who joins = <b>+{CFG['invite_reward']} searches</b>\n"
-           f"{CFG['invites_for_premium']} friends = <b>{CFG['premium_invite_days']} days Premium, free</b>\n"
+           f"{CFG['invites_for_premium']} friends = <b>{CFG['premium_invite_days']} days Premium</b> (admin approval required)\n"
            f"👥 You've invited: <b>{r['invites']}</b>\n"
-           f"⭐ Next Premium: <b>{CFG['invites_for_premium'] - r['invites'] % CFG['invites_for_premium']} more invites</b>\n\n"
+           f"⭐ Next reward: <b>{CFG['invites_for_premium'] - r['invites'] % CFG['invites_for_premium']} more invites</b>\n\n"
            "🔗 Your link:\n"
            f"<code>https://t.me/{get_meta('bot_username','')}?start=ref_{uid}</code>")
     return txt, cb_kb([[{"text": "📤 Share with friends", "url": share_url(uid)}],
@@ -710,9 +748,10 @@ def cmd_start(uid, payload=None):
             send(inviter, f"🎁 Someone joined with your link! +{CFG['invite_reward']} searches.")
             n = u(inviter)["invites"]
             if n % CFG["invites_for_premium"] == 0:
-                grant_premium(inviter, CFG["premium_invite_days"])
-                send(inviter, f"⭐ <b>{CFG['invites_for_premium']} invites reached</b> — "
-                              f"{CFG['premium_invite_days']} days of <b>Premium</b> unlocked, free.")
+                request_premium(inviter, CFG["premium_invite_days"], "invite",
+                                f"⭐ <b>{CFG['invites_for_premium']} invites reached</b> — "
+                                f"{CFG['premium_invite_days']} days of <b>Premium</b> requested.",
+                                admin_extra=f"\n📨 Invites: <b>{n}</b>")
     if not is_registered(uid):
         st = (u(uid) or {}).get("state_data") or ""
         if st.startswith("reg:"):
@@ -740,7 +779,6 @@ def cmd_next(uid):
     if pref in ("f", "m"):
         lines.append("")
         lines.append(f"🎯 Filter — {'❤️ Girl' if pref == 'f' else '😏 Boy'} only")
-        lines.append(f"⏳ <i>No match in {FILTER_GRACE}s — you'll be connected with anyone.</i>")
     kb = MAIN_KB
     if pref in ("f", "m"):
         kb = cb_kb([[{"text": "🎲 Match anyone", "callback_data": "pref:any"}]])
@@ -816,7 +854,7 @@ def cmd_share(uid):
     link = f"https://t.me/{get_meta('bot_username','')}?start=ref_{uid}"
     send(uid, "📤 <b>Share &amp; earn</b>\n\n"
               f"Every friend who joins with your link = <b>+{CFG['invite_reward']} searches</b>.\n"
-              f"{CFG['invites_for_premium']} friends = <b>{CFG['premium_invite_days']} days Premium, free</b>.\n\n"
+              f"{CFG['invites_for_premium']} friends = <b>{CFG['premium_invite_days']} days Premium</b> (admin approval required).\n\n"
               f"Your link (tap to copy):\n<code>{link}</code>\n\n"
               "Tap below to share it 👇",
          cb_kb([[{"text": "📤 Share with friends", "url": share_url(uid)}]]))
@@ -978,16 +1016,18 @@ def check_daily(uid):
     yest = _daynum(now - 86400)
     streak = ((r["streak"] or 0) + 1) if (r["last_daily"] or 0) == yest else 1
     coins_gain = 3 if streak % 7 == 0 else 1
-    bonus, until = "", r["premium_until"] or 0
+    bonus = ""
     if streak % 7 == 0:
-        until = max(now, until) + 86400
-        bonus = "\n👑 <b>7-day streak bonus:</b> +1 day Premium free!"
-    db.execute("UPDATE users SET streak=?, last_daily=?, coins=COALESCE(coins,0)+?, searches=searches+?, premium_until=? WHERE id=?",
-               (streak, today, coins_gain, 5, until, uid)); db.commit()
+        bonus = "\n👑 <b>7-day streak bonus:</b> 1 day Premium requested — needs admin approval."
+    db.execute("UPDATE users SET streak=?, last_daily=?, coins=COALESCE(coins,0)+?, searches=searches+? WHERE id=?",
+               (streak, today, coins_gain, 5, uid)); db.commit()
     to_next = 7 - (streak % 7)
     send(uid, f"🔥 <b>Day {streak} streak!</b>\n"
               f"🎁 +5 searches · 🪙 +{coins_gain} coins{bonus}\n"
               f"<i>Next 7-day Premium reward in {to_next} day(s).</i>")
+    if streak % 7 == 0:
+        request_premium(uid, 1, "streak7", "🔥 <b>7-day streak reached</b> — 1 day of <b>Premium</b> requested.",
+                        admin_extra=f"\n🔥 Streak: <b>{streak}</b>")
 
 def daily_text_kb(uid):
     r = u(uid)
@@ -999,8 +1039,8 @@ def daily_text_kb(uid):
            f"🪙 Coins: <b>{coins}</b>\n"
            f"👑 7-day Premium reward in: <b>{to_next}</b> day(s)\n\n"
            "Every day you open the bot: <b>+5 searches</b> and <b>+1 coin</b>.\n"
-           "Day 7 of a streak: <b>+3 coins</b> and <b>1 day Premium free</b>.\n\n"
-           "🪙 <b>10 coins = 1 day Premium</b>")
+           "Day 7 of a streak: <b>+3 coins</b> and <b>1 day Premium</b> (admin approval required).\n\n"
+           "🪙 <b>10 coins = 1 day Premium</b> (admin approval required)")
     rows = []
     if coins >= 10:
         rows.append([{"text": "👑 Redeem 10 coins → 1 day Premium", "callback_data": "coins:redeem"}])
@@ -1016,11 +1056,12 @@ def redeem_coins(uid):
     r = u(uid)
     if not r or (r["coins"] or 0) < 10:
         send(uid, "🪙 You need 10 coins to redeem — keep your streak going!"); return
-    now = int(time.time())
-    until = max(now, r["premium_until"] or 0) + 86400
-    db.execute("UPDATE users SET coins=coins-10, premium_until=? WHERE id=?", (until, uid)); db.commit()
-    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(until))
-    send(uid, f"👑 <b>1 day Premium redeemed!</b>\n\n✅ Premium active until <b>{when}</b>.")
+    if pending_prem_request(uid, "coins"):
+        send(uid, "⏳ You already have a coin redemption waiting for admin approval."); return
+    db.execute("UPDATE users SET coins=coins-10 WHERE id=?", (uid,)); db.commit()
+    rid = request_premium(uid, 1, "coins", "🪙 <b>10 coins redeemed</b> — 1 day of <b>Premium</b> requested.")
+    if not rid:                                # safety: refund if no request was created
+        db.execute("UPDATE users SET coins=COALESCE(coins,0)+10 WHERE id=?", (uid,)); db.commit()
 
 # ---- icebreakers ----
 BTN_ICE = "🎲 Icebreaker"
@@ -1115,6 +1156,7 @@ def cmd_stats(uid, mid=None):
     paid     = one("SELECT COUNT(DISTINCT user_id) FROM payments WHERE status='approved'")
     revenue  = one("SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='approved'")
     pending  = one("SELECT COUNT(*) FROM payments WHERE status='pending'")
+    premreqs = one("SELECT COUNT(*) FROM prem_requests WHERE status='pending'")
     openrep  = one("SELECT COUNT(*) FROM reports WHERE status='open'")
     banned   = one("SELECT COUNT(*) FROM users WHERE banned=1")
     chatting = one("SELECT COUNT(*) FROM users WHERE state='chatting'")
@@ -1136,14 +1178,15 @@ def cmd_stats(uid, mid=None):
            + (f" (🎯 {filtered} waiting on gender filter)" if filtered else "") + "\n\n"
            f"⭐ <b>Premium active:</b> {prem}\n"
            f"💳 <b>Paid users:</b> {paid}  ·  💰 <b>₹{revenue}</b> earned\n"
-           f"⏳ Pending payments: <b>{pending}</b>\n"
+           f"⏳ Pending payments: <b>{pending}</b>  ·  ⭐ Reward requests: <b>{premreqs}</b>\n"
            f"🚩 Open reports: <b>{openrep}</b>  ·  🚫 Banned: <b>{banned}</b>\n"
            "━━━━━━━━━━━━━━━\n"
            f"<i>{time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}</i>")
     kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": "stats:refresh"},
                  {"text": f"⏳ Pending ({pending})", "callback_data": "pending:open"}],
                 [{"text": f"⭐ Premium users ({prem})", "callback_data": "plist:0"},
-                 {"text": f"🚩 Reports ({openrep})", "callback_data": "reports:open"}]])
+                 {"text": f"🚩 Reports ({openrep})", "callback_data": "reports:open"}],
+                [{"text": f"⭐ Reward requests ({premreqs})", "callback_data": "premreqs:open"}]])
     edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
 def free_premium_users():
     now = int(time.time())
@@ -1559,6 +1602,8 @@ def handle(msg):
             cmd_freeloaders(uid); return
         if cmd in ("pending", "payments"):
             cmd_pending(uid); return
+        if cmd in ("premreqs", "premrequests", "rewardreqs"):
+            cmd_premreqs(uid); return
         if cmd in ("premiums", "subs", "pusers", "plist"):
             arg0 = args[0] if args else ""
             if arg0.isdigit() and u(int(arg0)): premium_view(uid, int(arg0))
@@ -1687,6 +1732,32 @@ def handle_cb(cb):
     if data in ("coins:none", "noop"):
         return
 
+    # ---- admin approve/reject reward premium requests (invite / streak / coins) ----
+    if data.startswith("preqok:") or data.startswith("preqno:"):
+        if uid != ADMIN:
+            answer_cb(cb["id"], "Admin only"); return
+        try: rid = int(data.split(":", 1)[1])
+        except Exception: return
+        r = db.execute("SELECT * FROM prem_requests WHERE id=?", (rid,)).fetchone()
+        if not r or r["status"] != "pending":
+            answer_cb(cb["id"], "Already handled / expired")
+            cmd_premreqs(uid, mid); return
+        target = r["user_id"]
+        if data.startswith("preqok:"):
+            db.execute("UPDATE prem_requests SET status='approved' WHERE id=?", (rid,)); db.commit()
+            when = add_premium_days(target, r["days"])
+            send(uid, f"✅ Approved: <b>{r['days']} day(s)</b> Premium for <code>{target}</code> (until {when}).")
+        else:
+            db.execute("UPDATE prem_requests SET status='rejected' WHERE id=?", (rid,)); db.commit()
+            if r["kind"] == "coins":
+                db.execute("UPDATE users SET coins=COALESCE(coins,0)+10 WHERE id=?", (target,)); db.commit()
+                send(target, "❌ Your Premium request was declined by admin — your 🪙 10 coins were refunded.")
+            else:
+                send(target, "❌ Your Premium request was declined by admin.")
+            send(uid, f"❌ Rejected request #{rid} from <code>{target}</code> ({REQ_KINDS.get(r['kind'], r['kind'])}).")
+        cmd_premreqs(uid, mid)   # refresh inbox / card
+        return
+
     # ---- admin approve/reject ----
     if data.startswith("approve:") or data.startswith("reject:"):
         if uid != ADMIN:
@@ -1743,6 +1814,7 @@ def handle_cb(cb):
     # ---- menu navigation ----
     if data == "stats:refresh": cmd_stats(uid, mid); return
     if data in ("pending:open", "pending:refresh"): cmd_pending(uid, mid); return
+    if data == "premreqs:open": cmd_premreqs(uid, mid); return
     if data == "revokefree:yes":
         do_revoke_free(uid, mid); return
 
@@ -1844,7 +1916,7 @@ def handle_cb(cb):
         cmd_blocklist(uid); return
 
 # ---------------------------------------------------------------- loop
-SETTINGS_VER = "5"
+SETTINGS_VER = "6"
 
 def apply_settings():
     """Apply bot profile/commands in the background; never blocks polling.
@@ -1865,7 +1937,7 @@ def apply_settings():
                         "• /start — jump into a random chat\n"
                         "• ❤️ Find Girl · 😏 Find Boy — choose who you meet (Premium)\n"
                         "• /profile — level up your matches\n"
-                        "• /invite — 5 friends = 7 days Premium, free\n\n"
+                        "• /invite — 5 friends = 7 days Premium (admin approval)\n\n"
                         "🔒 No names · no usernames · no photos · no history\n"
                         "🛡 You stay anonymous unless you tap /link\n\n"
                         "👉 Tap Start and say hi to someone new."))
@@ -1879,8 +1951,8 @@ def apply_settings():
             {"command": "media", "description": "🎛 Choose which media you receive"},
             {"command": "profile", "description": "👤 View or edit your profile"},
             {"command": "premium", "description": "⭐ Premium — gender filter & unlimited searches"},
-            {"command": "invite", "description": "🎁 Invite 5 friends → 7 days Premium free"},
-            {"command": "daily", "description": "🔥 Daily reward — streak, coins & free Premium"},
+            {"command": "invite", "description": "🎁 Invite 5 friends → 7 days Premium (approval)"},
+            {"command": "daily", "description": "🔥 Daily reward — streak, coins & Premium"},
             {"command": "report", "description": "🚩 Report a user"},
             {"command": "share", "description": "📤 Share the bot with friends"},
             {"command": "blocklist", "description": "🚫 See all blocked users"},
@@ -1928,7 +2000,7 @@ def main():
                         elif "callback_query" in x: handle_cb(x["callback_query"])
                     except Exception:
                         traceback.print_exc()
-            try_match()      # runs every poll tick so grace timers and stale purges fire without new messages
+            try_match()      # runs every poll tick so matching + stale purge fire without new messages
         except KeyboardInterrupt:
             print("bye"); return
         except Exception:
