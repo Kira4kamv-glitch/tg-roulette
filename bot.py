@@ -85,6 +85,9 @@ ensure_col("users", "last_daily", "INTEGER DEFAULT 0")
 ensure_col("users", "coins", "INTEGER DEFAULT 0")
 ensure_col("users", "registered", "INTEGER DEFAULT 0")
 ensure_col("users", "country", "TEXT DEFAULT ''")
+ensure_col("users", "first_name", "TEXT DEFAULT ''")
+ensure_col("users", "last_name", "TEXT DEFAULT ''")
+ensure_col("users", "username", "TEXT DEFAULT ''")
 ensure_col("payments", "days", "INTEGER DEFAULT 0")
 ensure_col("payments", "currency", "TEXT DEFAULT ''")
 
@@ -242,14 +245,23 @@ def u(uid):
 
 def ensure_user(tg):
     uid = tg["id"]
+    first = (tg.get("first_name") or "")[:64]
+    last  = (tg.get("last_name") or "")[:64]
+    uname = (tg.get("username") or "")[:64]
     if not u(uid):
-        db.execute("INSERT INTO users(id,created) VALUES(?,?)", (uid, int(time.time()))); db.commit()
+        db.execute("INSERT INTO users(id,created,first_name,last_name,username) VALUES(?,?,?,?,?)",
+                   (uid, int(time.time()), first, last, uname)); db.commit()
         refill(uid)
         if ADMIN and uid != ADMIN:
             total = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
             nm = tg.get("first_name") or tg.get("username") or "someone"
             send(ADMIN, f"🆕 <b>New user joined!</b>\n👤 {html.escape(str(nm))}\n"
                         f"🆔 <code>{uid}</code>\n👥 Total members: <b>{total}</b>")
+    else:
+        db.execute("UPDATE users SET first_name=COALESCE(NULLIF(?,''),first_name), "
+                   "last_name=COALESCE(NULLIF(?,''),last_name), "
+                   "username=COALESCE(NULLIF(?,''),username) WHERE id=?",
+                   (first, last, uname, uid)); db.commit()
     return u(uid)
 
 def touch(uid):
@@ -362,7 +374,9 @@ def cmd_premreqs(uid, mid=None):
     rows = db.execute("SELECT * FROM prem_requests WHERE status='pending' ORDER BY ts").fetchall()
     if not rows:
         t = "✅ <b>No pending Premium reward requests.</b>"
-        edit(uid, mid, t) if mid else send(uid, t); return
+        kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": "premreqs:open"},
+                     {"text": "🛠 Admin panel", "callback_data": "adminpanel"}]])
+        edit(uid, mid, t, kb) if mid else send(uid, t, kb); return
     lines = [f"⭐ <b>PENDING PREMIUM REQUESTS — {len(rows)}</b>", "━━━━━━━━━━━━━━━"]
     kb = []
     for r in rows[:15]:
@@ -372,7 +386,8 @@ def cmd_premreqs(uid, mid=None):
                      f"   🎁 {r['days']} day(s)  ·  🕒 {when}")
         kb.append([{"text": f"✅ Approve #{r['id']}", "callback_data": f"preqok:{r['id']}"},
                    {"text": f"❌ Reject #{r['id']}", "callback_data": f"preqno:{r['id']}"}])
-    kb.append([{"text": "🔄 Refresh", "callback_data": "premreqs:open"}])
+    kb.append([{"text": "🔄 Refresh", "callback_data": "premreqs:open"},
+               {"text": "🛠 Admin panel", "callback_data": "adminpanel"}])
     txt = "\n".join(lines)
     edit(uid, mid, txt, cb_kb(kb)) if mid else send(uid, txt, cb_kb(kb))
 
@@ -481,6 +496,7 @@ def refit_main_kb():
     MAIN_KB["keyboard"][0][1] = _b
 def cb_kb(rows): return {"inline_keyboard": rows}
 def back_kb(): return cb_kb([[{"text": "⬅️ Back to menu", "callback_data": "menu:home"}]])
+def admin_back_kb(): return cb_kb([[{"text": "🛠 Admin panel", "callback_data": "adminpanel"}]])
 
 # ---------------------------------------------------------------- content
 RULES = ("<b>📜 Chat Rules</b>\n"
@@ -1070,7 +1086,7 @@ def cmd_reports(uid, mid=None):
     rows = db.execute("SELECT * FROM reports WHERE status='open' ORDER BY ts DESC").fetchall()
     if not rows:
         t = "🚩 <b>Reports</b>\n\n✅ No open reports."
-        edit(uid, mid, t, back_kb()) if mid else send(uid, t, back_kb()); return
+        edit(uid, mid, t, admin_back_kb()) if mid else send(uid, t, admin_back_kb()); return
     names = {k: v for k, v in REPORT_REASONS}
     lines = [f"🚩 <b>OPEN REPORTS — {len(rows)}</b>", "━━━━━━━━━━━━━━━"]
     kb = []
@@ -1086,7 +1102,8 @@ def cmd_reports(uid, mid=None):
                    {"text": f"✅ Dismiss #{r['id']}", "callback_data": f"rdismiss:{r['id']}"}])
     if len(rows) > 10:
         lines.append(f"\n…and <b>{len(rows)-10}</b> more")
-    kb.append([{"text": "🔄 Refresh", "callback_data": "reports:open"}])
+    kb.append([{"text": "🔄 Refresh", "callback_data": "reports:open"},
+               {"text": "🛠 Admin panel", "callback_data": "adminpanel"}])
     txt = "\n".join(lines)
     edit(uid, mid, txt, cb_kb(kb)) if mid else send(uid, txt, cb_kb(kb))
 
@@ -1128,17 +1145,26 @@ def cmd_unban(uid, args):
     send(uid, f"✅ <b>Unbanned</b> <code>{target}</code>.")
     send(target, "✅ Your access has been restored. Welcome back!")
 
-def cmd_bans(uid):
+def cmd_bans(uid, mid=None):
     if uid != ADMIN:
         send(uid, "⛔ This command is for the admin only."); return
     rows = db.execute("SELECT id, nickname FROM users WHERE banned=1 ORDER BY id").fetchall()
     if not rows:
-        send(uid, "✅ No banned users."); return
+        t = "✅ <b>No banned users.</b>"
+        edit(uid, mid, t, admin_back_kb()) if mid else send(uid, t, admin_back_kb()); return
     lines = [f"🚫 <b>Banned users — {len(rows)}</b>", "━━━━━━━━━━━━━━━"]
-    for r in rows[:30]:
-        lines.append(f"• <code>{r['id']}</code> {html.escape(r['nickname'] or 'Stranger')}")
-    lines.append("\n<i>Use /unban &lt;id&gt; to restore access.</i>")
-    send(uid, "\n".join(lines))
+    kb = []
+    for r in rows[:10]:
+        nm = html.escape(r["nickname"] or "Stranger")
+        lines.append(f"• <code>{r['id']}</code> {nm}")
+        kb.append([{"text": f"♻️ Unban {nm} ({r['id']})", "callback_data": f"unban:{r['id']}"}])
+    if len(rows) > 10:
+        lines.append(f"\n…and <b>{len(rows)-10}</b> more")
+    lines.append("\n<i>Tap ♻️ Unban to restore access, or use /ban &lt;id&gt; [reason] · /unban &lt;id&gt;.</i>")
+    kb.append([{"text": "🔄 Refresh", "callback_data": "bans:open"},
+               {"text": "🛠 Admin panel", "callback_data": "adminpanel"}])
+    txt = "\n".join(lines)
+    edit(uid, mid, txt, cb_kb(kb)) if mid else send(uid, txt, cb_kb(kb))
 
 # ---- spam filter toggle ----
 def cmd_spamfilter(uid, args):
@@ -1289,6 +1315,253 @@ def rc_decline(uid, other, mid=None):
     if mid: edit(uid, mid, "❌ <b>Reconnect declined.</b>")
     send(other, "😔 Your last partner declined to reconnect.")
 
+# ---- admin control panel ----
+def _count(q, *a):
+    r = db.execute(q, a).fetchone()
+    return r[0] if r and r[0] is not None else 0
+
+def admin_panel_kb():
+    now = int(time.time())
+    pending  = _count("SELECT COUNT(*) FROM payments WHERE status='pending'")
+    premreqs = _count("SELECT COUNT(*) FROM prem_requests WHERE status='pending'")
+    reports  = _count("SELECT COUNT(*) FROM reports WHERE status='open'")
+    prem     = _count("SELECT COUNT(*) FROM users WHERE premium_until > ?", now)
+    banned   = _count("SELECT COUNT(*) FROM users WHERE banned=1")
+    live = bot_enabled(); ann = announce_enabled()
+    spam = get_meta("spam_filter", "1") != "0"
+    return cb_kb([
+        [{"text": "📊 Stats", "callback_data": "stats:refresh"},
+         {"text": f"⏳ Pending ({pending})", "callback_data": "pending:open"}],
+        [{"text": f"⭐ Reward requests ({premreqs})", "callback_data": "premreqs:open"},
+         {"text": f"⭐ Premium users ({prem})", "callback_data": "plist:0"}],
+        [{"text": "🚨 Unpaid Premium", "callback_data": "freeloaders:open"},
+         {"text": f"🚩 Reports ({reports})", "callback_data": "reports:open"}],
+        [{"text": f"🚫 Bans ({banned})", "callback_data": "bans:open"},
+         {"text": "🕵️ Who's chatting", "callback_data": "who:list"}],
+        [{"text": "🎁 Grant Premium", "callback_data": "admin:grant"},
+         {"text": "🎨 Button icons", "callback_data": "admin:icons"}],
+        [{"text": f"📣 Announcements: {'ON' if ann else 'OFF'}", "callback_data": "adtoggle"},
+         {"text": "📢 Channel", "callback_data": "admin:channel"}],
+        [{"text": f"🛡 Spam filter: {'ON' if spam else 'OFF'}", "callback_data": "spamtoggle"},
+         {"text": "📝 Broadcast help", "callback_data": "admin:broadcast"}],
+        [{"text": ("⏸ Pause bot" if live else "▶️ Resume bot"), "callback_data": "bottoggle"}],
+        [{"text": "🛑 Stop everyone's chat", "callback_data": "stopall:ask"}],
+        [{"text": "🔄 Refresh", "callback_data": "adminpanel"}],
+    ])
+
+def cmd_adminpanel(uid, mid=None):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    now = int(time.time())
+    live = bot_enabled()
+    chatting = _count("SELECT COUNT(*) FROM pairs")
+    queued   = _count("SELECT COUNT(*) FROM queue")
+    prem     = _count("SELECT COUNT(*) FROM users WHERE premium_until > ?", now)
+    pending  = _count("SELECT COUNT(*) FROM payments WHERE status='pending'")
+    premreqs = _count("SELECT COUNT(*) FROM prem_requests WHERE status='pending'")
+    reports  = _count("SELECT COUNT(*) FROM reports WHERE status='open'")
+    banned   = _count("SELECT COUNT(*) FROM users WHERE banned=1")
+    txt = ("🛠 <b>ADMIN CONTROL PANEL</b>\n"
+           "━━━━━━━━━━━━━━━\n"
+           f"🤖 Bot: <b>{'🟢 LIVE' if live else '🛠 PAUSED'}</b>\n"
+           f"💬 Chats: <b>{chatting}</b> · 🔎 Searching: <b>{queued}</b>\n"
+           f"⭐ Active Premium: <b>{prem}</b> · 🚫 Banned: <b>{banned}</b>\n"
+           f"⏳ Pending payments: <b>{pending}</b> · ⭐ Reward requests: <b>{premreqs}</b>\n"
+           f"🚩 Open reports: <b>{reports}</b>\n"
+           "━━━━━━━━━━━━━━━\n"
+           "Every admin tool in one place — tap a button:")
+    kb = admin_panel_kb()
+    edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
+
+def admin_grant_info(uid, mid=None):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    txt = ("🎁 <b>Grant Premium</b>\n\n"
+           "Send:\n<code>/grant &lt;user_id&gt; [days]</code>\n\n"
+           f"• Default: <b>{CFG['premium_days']} days</b>\n"
+           "• Also works by replying to a user's message\n"
+           "• Extends from their current expiry, never shortens it\n\n"
+           "To remove Premium: ⭐ Premium users → pick a user → ⛔ Revoke.")
+    kb = cb_kb([[{"text": "⭐ Premium users", "callback_data": "plist:0"}],
+                [{"text": "🛠 Admin panel", "callback_data": "adminpanel"}]])
+    edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
+
+def admin_broadcast_info(uid, mid=None):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    txt = ("📣 <b>Announce / broadcast</b>\n\n"
+           f"Announcements are <b>{'ON' if announce_enabled() else 'OFF'}</b>.\n\n"
+           "Send:\n<code>/announce &lt;text&gt;</code>\n\n"
+           "It shows a <b>preview</b> with:\n"
+           "👁 Test on me · 📤 Send to all · ❌ Cancel\n"
+           "Nothing is sent until you tap <b>📤 Send to all</b>.\n\n"
+           "Or post in your announcement channel — it comes here for preview first.\n"
+           "Use the toggle in the panel or <code>/announce on|off</code>.")
+    edit(uid, mid, txt, admin_back_kb()) if mid else send(uid, txt, admin_back_kb())
+
+def cmd_icons(uid, mid=None):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    gid = get_meta("icon_girl") or "—"
+    bid = get_meta("icon_boy") or "—"
+    cid = get_meta("icon_check") or "—"
+    txt = ("🎨 <b>Button icons</b>\n\n"
+           f"👩 Girl icon: <code>{html.escape(gid)}</code>\n"
+           f"👨 Boy icon: <code>{html.escape(bid)}</code>\n"
+           f"☑️ Check icon: <code>{html.escape(cid)}</code>\n\n"
+           "<b>Set icons:</b>\n"
+           "<code>/seticon girl &lt;custom_emoji_id&gt;</code>\n"
+           "<code>/seticon boy &lt;custom_emoji_id&gt;</code>\n"
+           "<code>/seticon check &lt;custom_emoji_id&gt;</code>\n\n"
+           "<i>Custom emoji icons need Telegram Premium on the owner's account; standard emojis are used when unset.</i>")
+    edit(uid, mid, txt, admin_back_kb()) if mid else send(uid, txt, admin_back_kb())
+
+# ---- stop everyone's chat (admin panic button) ----
+def stop_all_ask(uid, mid=None):
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    n_pairs = _count("SELECT COUNT(*) FROM pairs")
+    n_q     = _count("SELECT COUNT(*) FROM queue")
+    txt = ("🛑 <b>Stop everyone's chat?</b>\n\n"
+           f"💬 Active chats: <b>{n_pairs}</b>\n"
+           f"🔎 Searching in queue: <b>{n_q}</b>\n\n"
+           "This ends <b>every</b> chat right now, clears the whole search queue, "
+           "sets everyone idle and notifies every affected user.\n\n"
+           "⚠️ <b>Cannot be undone</b> — everyone will need to tap ➡️ Next again.")
+    kb = cb_kb([[{"text": f"✅ Yes — stop everyone ({n_pairs} chats · {n_q} searching)", "callback_data": "stopall:yes"}],
+                [{"text": "❌ Cancel", "callback_data": "adminpanel"}]])
+    edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
+
+def do_stop_all(uid, mid=None):
+    if uid != ADMIN: return
+    pairs = db.execute("SELECT a, b FROM pairs").fetchall()
+    queued = [r["user_id"] for r in db.execute("SELECT user_id FROM queue").fetchall()]
+    targets = {}
+    for p in pairs:
+        if p["a"]: targets[p["a"]] = "chat"
+        if p["b"]: targets[p["b"]] = "chat"
+    for q in queued:
+        targets.setdefault(q, "search")
+    db.execute("DELETE FROM pairs")
+    db.execute("DELETE FROM queue")
+    db.execute("DELETE FROM msgmap")
+    db.execute("UPDATE users SET state='idle' WHERE state IS NOT NULL AND state!='idle'")
+    db.commit()
+    sent = 0
+    for x, kind in targets.items():
+        if kind == "chat":
+            ok = send(x, "🛑 <b>Chat ended by admin</b>\n\nAll chats were stopped by the admin.\n"
+                         "Tap ➡️ Next to find a new partner.", MAIN_KB)
+        else:
+            ok = send(x, "🛑 <b>Search stopped by admin</b>\n\nAll searches were stopped by the admin.\n"
+                         "Tap ➡️ Next to search again.", MAIN_KB)
+        if ok: sent += 1
+        time.sleep(0.05)
+    done = (f"🛑 <b>Everyone stopped</b>\n\n"
+            f"💬 Chats ended: <b>{len(pairs)}</b>\n"
+            f"🔎 Searches cancelled: <b>{len(queued)}</b>\n"
+            f"📨 Users notified: <b>{sent}</b>\n\n"
+            "<i>Everyone is now idle. They can tap ➡️ Next to start again.</i>")
+    kb = cb_kb([[{"text": "🛠 Admin panel", "callback_data": "adminpanel"}]])
+    edit(uid, mid, done, kb) if mid else send(uid, done, kb)
+
+# ---- /who: admin sees partner name, chat ID + Telegram profile ----
+def tg_profile(uid, live=False):
+    """Best-effort Telegram identity: live getChat when asked, stored fields otherwise."""
+    r = u(uid) or {}
+    info = None
+    if live:
+        try: info = api("getChat", chat_id=uid)
+        except Exception: info = None
+    if not isinstance(info, dict): info = {}
+    first = (info.get("first_name") or r.get("first_name") or "").strip()
+    last  = (info.get("last_name") or r.get("last_name") or "").strip()
+    uname = (info.get("username") or r.get("username") or "").strip().lstrip("@")
+    return {"first_name": first, "last_name": last, "username": uname,
+            "name": (first + " " + last).strip()}
+
+def tg_link(uid, info=None):
+    uname = (info or {}).get("username") or ""
+    if uname:
+        esc = html.escape(uname)
+        return f'<a href="https://t.me/{esc}">@{esc}</a>'
+    return f'<a href="tg://user?id={uid}">open Telegram profile</a>'
+
+def _who_card(target, live=True):
+    r = u(target)
+    if not r: return None
+    info = tg_profile(target, live=live)
+    p = get_partner(target)
+    in_q = db.execute("SELECT 1 FROM queue WHERE user_id=?", (target,)).fetchone()
+    state = "🚫 banned" if r["banned"] else ("💬 chatting" if p else ("🔎 searching" if in_q else "⚪ idle"))
+    g = {"m": "♂ male", "f": "♀ female", "o": "other"}.get(r["gender"], "—")
+    last = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last_seen"])) if r["last_seen"] else "—"
+    lines = [
+        f"👤 Nickname: <b>{html.escape(r['nickname'] or 'Stranger')}</b>",
+        f"🪪 Telegram name: <b>{html.escape(info['name']) or '—'}</b>",
+        f"🔗 Telegram profile: {tg_link(target, info)}",
+        f"🆔 Chat ID: <code>{target}</code>",
+        f"⚧ {g} · 🎂 {r['age'] or '—'} · 🌍 {html.escape(r['country'] or '—')}",
+        f"⭐ Premium: {'✅ Active' if is_premium(target) else '❌ Not active'} · 🎁 Invites: {r['invites'] or 0}",
+        f"📌 Status: {state}",
+        f"🕒 Last seen: {last}",
+    ]
+    return "\n".join(lines), info, p
+
+def cmd_who(uid, args=None, mid=None):
+    """Admin-only: see who someone is chatting with — name, chat ID, Telegram profile."""
+    if uid != ADMIN:
+        send(uid, "⛔ This command is for the admin only."); return
+    args = args or []
+    target = None
+    if args:
+        try: target = int(str(args[0]).lstrip("@"))
+        except Exception: target = None
+    if target is None and get_partner(uid):
+        target = get_partner(uid)                 # /who while admin is chatting → own partner
+    if target is not None:
+        card = _who_card(target)
+        if not card:
+            t = f"❌ No user found with id <code>{target}</code>."
+            edit(uid, mid, t, admin_back_kb()) if mid else send(uid, t, admin_back_kb()); return
+        lines, info, p = card
+        txt = ("🕵️ <b>Who is this?</b> (admin only)\n"
+               "━━━━━━━━━━━━━━━\n" + lines)
+        if p:
+            pr = u(p) or {}
+            pinfo = tg_profile(p, live=False)
+            txt += ("\n\n💬 <b>Currently chatting with:</b>\n"
+                    f"👤 <b>{html.escape(pr.get('nickname') or 'Stranger')}</b>\n"
+                    f"🪪 Telegram name: <b>{html.escape(pinfo['name']) or '—'}</b>\n"
+                    f"🔗 {tg_link(p, pinfo)}\n"
+                    f"🆔 Chat ID: <code>{p}</code>")
+        kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": f"who:{target}"}],
+                    [{"text": "🛠 Admin panel", "callback_data": "adminpanel"}]])
+        edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
+        return
+    pairs = db.execute("SELECT a, b, started FROM pairs ORDER BY started DESC").fetchall()
+    kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": "who:list"}],
+                [{"text": "🛠 Admin panel", "callback_data": "adminpanel"}]])
+    if not pairs:
+        txt = ("🕵️ <b>Who's chatting</b>\n\n"
+               "💬 Nobody is chatting right now.\n\n"
+               "<i>Tip: send <code>/who &lt;user_id&gt;</code> — or <code>/who</code> while you're in a chat — "
+               "to see the other person's name, chat ID and Telegram profile.</i>")
+        edit(uid, mid, txt, kb) if mid else send(uid, txt, kb); return
+    lines = [f"🕵️ <b>Who's chatting now — {len(pairs)}</b>", "━━━━━━━━━━━━━━━"]
+    for p in pairs[:10]:
+        a, b = p["a"], p["b"]
+        ra, rb = (u(a) or {}), (u(b) or {})
+        ia, ib = tg_profile(a, live=False), tg_profile(b, live=False)
+        lines.append(f"👤 <b>{html.escape(ra.get('nickname') or 'Stranger')}</b> · 🆔 <code>{a}</code>\n"
+                     f"   🪪 {html.escape(ia['name']) or '—'} · {tg_link(a, ia)}\n"
+                     f"👤 <b>{html.escape(rb.get('nickname') or 'Stranger')}</b> · 🆔 <code>{b}</code>\n"
+                     f"   🪪 {html.escape(ib['name']) or '—'} · {tg_link(b, ib)}")
+    if len(pairs) > 10:
+        lines.append(f"\n…and <b>{len(pairs)-10}</b> more")
+    txt = "\n".join(lines)
+    edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
+
 def cmd_stats(uid, mid=None):
     """Admin-only dashboard."""
     if uid != ADMIN:
@@ -1331,7 +1604,8 @@ def cmd_stats(uid, mid=None):
                  {"text": f"⏳ Pending ({pending})", "callback_data": "pending:open"}],
                 [{"text": f"⭐ Premium users ({prem})", "callback_data": "plist:0"},
                  {"text": f"🚩 Reports ({openrep})", "callback_data": "reports:open"}],
-                [{"text": f"⭐ Reward requests ({premreqs})", "callback_data": "premreqs:open"}]])
+                [{"text": f"⭐ Reward requests ({premreqs})", "callback_data": "premreqs:open"}],
+                [{"text": "🛠 Admin panel", "callback_data": "adminpanel"}]])
     edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
 def free_premium_users():
     now = int(time.time())
@@ -1347,7 +1621,7 @@ def cmd_freeloaders(uid, mid=None):
     rows = free_premium_users()
     if not rows:
         t = "✅ <b>All clean!</b>\nNo unpaid Premium accounts found."
-        edit(uid, mid, t, back_kb()) if mid else send(uid, t); return
+        edit(uid, mid, t, admin_back_kb()) if mid else send(uid, t, admin_back_kb()); return
     lines = [f"🚨 <b>Unpaid Premium accounts:</b> {len(rows)}\n"]
     for r in rows[:30]:
         exp = time.strftime("%Y-%m-%d", time.localtime(r["premium_until"]))
@@ -1357,7 +1631,7 @@ def cmd_freeloaders(uid, mid=None):
     lines.append("\n⚠️ These have Premium but no approved payment.")
     lines.append("<i>(Anyone you granted manually by hand also shows here — check before nuking.)</i>")
     kb = cb_kb([[{"text": f"🚫 Revoke all {len(rows)} & notify", "callback_data": "revokefree:yes"}],
-                [{"text": "⬅️ Cancel", "callback_data": "menu:home"}]])
+                [{"text": "🛠 Admin panel", "callback_data": "adminpanel"}]])
     txt = "\n".join(lines)
     edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
 
@@ -1379,7 +1653,7 @@ def do_revoke_free(uid, mid=None):
         time.sleep(0.05)
     t = (f"✅ <b>Done.</b>\nRevoked Premium from <b>{n}</b> account(s) "
          f"and sent them the notice.")
-    edit(uid, mid, t, back_kb()) if mid else send(uid, t)
+    edit(uid, mid, t, admin_back_kb()) if mid else send(uid, t, admin_back_kb())
 
 # ---- premium subscribers panel ----
 PREMIUM_PAGE = 6
@@ -1410,7 +1684,7 @@ def cmd_premiums(uid, mid=None, page=0):
     rows = premium_rows()
     if not rows:
         t = "⭐ <b>Premium users</b>\n\nNo active Premium subscribers right now."
-        edit(uid, mid, t, back_kb()) if mid else send(uid, t, back_kb()); return
+        edit(uid, mid, t, admin_back_kb()) if mid else send(uid, t, admin_back_kb()); return
     pages = max(1, (len(rows) + PREMIUM_PAGE - 1) // PREMIUM_PAGE)
     page = max(0, min(page, pages - 1))
     chunk = rows[page * PREMIUM_PAGE:(page + 1) * PREMIUM_PAGE]
@@ -1431,7 +1705,7 @@ def cmd_premiums(uid, mid=None, page=0):
     if page < pages - 1: nav.append({"text": "➡️", "callback_data": f"plist:{page+1}"})
     kb.append(nav)
     kb.append([{"text": "🔄 Refresh", "callback_data": f"plist:{page}"},
-               {"text": "⬅️ Back", "callback_data": "menu:home"}])
+               {"text": "🛠 Admin panel", "callback_data": "adminpanel"}])
     lines.append("\n<i>💳 paid · 🎁 granted by hand</i>")
     txt = "\n".join(lines)
     edit(uid, mid, txt, cb_kb(kb)) if mid else send(uid, txt, cb_kb(kb))
@@ -1465,7 +1739,8 @@ def premium_view(uid, target, mid=None):
            f"📅 Joined: {joined}\n"
            f"🛡 Status: {'banned' if r['banned'] else 'active'}")
     kb = cb_kb([[{"text": "⛔ Revoke Premium", "callback_data": f"rv:{target}"}],
-                [{"text": "⬅️ Back to list", "callback_data": "plist:0"}]])
+                [{"text": "⬅️ Back to list", "callback_data": "plist:0"}],
+                [{"text": "🛠 Admin panel", "callback_data": "adminpanel"}]])
     edit(uid, mid, txt, kb) if mid else send(uid, txt, kb)
 
 def premium_revoke_ask(uid, target, mid=None):
@@ -1506,7 +1781,9 @@ def cmd_pending(uid, mid=None):
     rows = pending_payments()
     if not rows:
         t = "✅ <b>No pending payments.</b>\nYou're all caught up!"
-        edit(uid, mid, t, back_kb()) if mid else send(uid, t); return
+        kb = cb_kb([[{"text": "🔄 Refresh", "callback_data": "pending:refresh"},
+                     {"text": "🛠 Admin panel", "callback_data": "adminpanel"}]])
+        edit(uid, mid, t, kb) if mid else send(uid, t, kb); return
     lines = [f"💳 <b>PENDING PAYMENTS — {len(rows)}</b>\n"
              "━━━━━━━━━━━━━━━"]
     kb = []
@@ -1524,7 +1801,7 @@ def cmd_pending(uid, mid=None):
         lines.append(f"\n…and <b>{len(rows)-10}</b> more")
     lines.append("\nTap <b>Approve</b> to activate Premium, or <b>Reject</b> to decline.")
     kb.append([{"text": "🔄 Refresh", "callback_data": "pending:refresh"},
-               {"text": "⬅️ Back", "callback_data": "menu:home"}])
+               {"text": "🛠 Admin panel", "callback_data": "adminpanel"}])
     txt = "\n".join(lines)
     edit(uid, mid, txt, cb_kb(kb)) if mid else send(uid, txt, cb_kb(kb))
 
@@ -1571,30 +1848,32 @@ def cmd_announce(uid, arg):
                  {"text": f"📤 Send to all ({n})", "callback_data": f"annsend:{tok}"}],
                 [{"text": "❌ Cancel", "callback_data": f"anncancel:{tok}"}]]))
 
-def cmd_channel(uid):
+def cmd_channel(uid, mid=None):
     if uid != ADMIN:
         send(uid, "⛔ This command is for the admin only."); return
     ch = get_meta("channel_id")
     if not ch:
-        send(uid, "📢 <b>Announcement channel</b>\n\n❌ Status: <b>Not connected</b>\n\n"
-                  "1. Channel → Administrators → Add Admin → <b>@Findsomeone_bot</b>\n"
-                  "2. Allow <b>Post messages</b>\n"
-                  "3. Post anything in the channel → connected automatically")
+        txt = ("📢 <b>Announcement channel</b>\n\n❌ Status: <b>Not connected</b>\n\n"
+               "1. Channel → Administrators → Add Admin → <b>@Findsomeone_bot</b>\n"
+               "2. Allow <b>Post messages</b>\n"
+               "3. Post anything in the channel → connected automatically")
+        edit(uid, mid, txt, admin_back_kb()) if mid else send(uid, txt, admin_back_kb())
         return
-    send(uid, f"📢 <b>Announcement channel</b>\n\n"
-              f"✅ Status: <b>Connected</b>\n"
-              f"Name: <b>{html.escape(get_meta('channel_title','channel'))}</b>\n"
-              f"ID: <code>{ch}</code>\n"
-              f"Announcements: <b>{'ON' if announce_enabled() else 'OFF'}</b> (<code>/announce on|off</code>)\n"
-              f"Channel posts: <b>preview here first → 👁 Test on me / 📤 Send to all / ❌ Cancel</b>")
+    txt = (f"📢 <b>Announcement channel</b>\n\n"
+           f"✅ Status: <b>Connected</b>\n"
+           f"Name: <b>{html.escape(get_meta('channel_title','channel'))}</b>\n"
+           f"ID: <code>{ch}</code>\n"
+           f"Announcements: <b>{'ON' if announce_enabled() else 'OFF'}</b> (<code>/announce on|off</code>)\n"
+           f"Channel posts: <b>preview here first → 👁 Test on me / 📤 Send to all / ❌ Cancel</b>")
+    edit(uid, mid, txt, admin_back_kb()) if mid else send(uid, txt, admin_back_kb())
 
 def cmd_seticon(uid, arg):
     if uid != ADMIN:
         send(uid, "⛔ This command is for the admin only."); return
     parts = (arg or "").split()
-    if len(parts) != 2 or parts[0] not in ("girl", "boy"):
-        send(uid, "Usage: <code>/seticon girl &lt;custom_emoji_id&gt;</code>\n"
-                  "First send a Telegram <b>Premium custom emoji</b> to the bot — it replies with its id.")
+    if len(parts) != 2 or parts[0] not in ("girl", "boy", "check"):
+        send(uid, "Usage: <code>/seticon girl|boy|check &lt;custom_emoji_id&gt;</code>\n"
+                  "<i>Custom emoji IDs require Telegram Premium on the bot owner's account.</i>")
         return
     set_meta(f"icon_{parts[0]}", parts[1].strip())
     refit_main_kb()
@@ -1750,8 +2029,12 @@ def handle(msg):
             cmd_bans(uid); return
         if cmd == "spamfilter":
             cmd_spamfilter(uid, args); return
-        if cmd in ("stats", "admin", "dashboard"):
+        if cmd in ("stats", "stat"):
             cmd_stats(uid); return
+        if cmd in ("admin", "adminpanel", "panel", "dashboard", "ap"):
+            cmd_adminpanel(uid); return
+        if cmd in ("who", "whois"):
+            cmd_who(uid, args); return
         if cmd in ("freeloaders", "audit", "unpaid"):
             cmd_freeloaders(uid); return
         if cmd in ("pending", "payments"):
@@ -1967,6 +2250,59 @@ def handle_cb(cb):
             announce(txt)
         edit(uid, mid, f"📣 Sending to <b>{n}</b> users…")
         return
+
+    # ---- admin control panel callbacks ----
+    if data in ("adminpanel", "adminpanel:refresh"):
+        if uid != ADMIN: return
+        cmd_adminpanel(uid, mid); return
+    if data == "bottoggle":
+        if uid != ADMIN: return
+        set_meta("bot_enabled", "0" if bot_enabled() else "1")
+        cmd_adminpanel(uid, mid); return
+    if data == "adtoggle":
+        if uid != ADMIN: return
+        set_meta("announce_enabled", "0" if announce_enabled() else "1")
+        cmd_adminpanel(uid, mid); return
+    if data == "spamtoggle":
+        if uid != ADMIN: return
+        set_meta("spam_filter", "0" if get_meta("spam_filter", "1") != "0" else "1")
+        cmd_adminpanel(uid, mid); return
+    if data == "admin:grant":
+        if uid != ADMIN: return
+        admin_grant_info(uid, mid); return
+    if data == "admin:broadcast":
+        if uid != ADMIN: return
+        admin_broadcast_info(uid, mid); return
+    if data == "admin:channel":
+        if uid != ADMIN: return
+        cmd_channel(uid, mid); return
+    if data == "admin:icons":
+        if uid != ADMIN: return
+        cmd_icons(uid, mid); return
+    if data == "freeloaders:open":
+        if uid != ADMIN: return
+        cmd_freeloaders(uid, mid); return
+    if data == "bans:open":
+        if uid != ADMIN: return
+        cmd_bans(uid, mid); return
+    if data.startswith("unban:"):
+        if uid != ADMIN: return
+        try: t = int(data.split(":", 1)[1])
+        except Exception: return
+        if t and t != ADMIN:
+            db.execute("UPDATE users SET banned=0 WHERE id=?", (t,)); db.commit()
+            send(t, "✅ Your access has been restored. Welcome back!")
+        cmd_bans(uid, mid); return
+    if data == "stopall:ask":
+        if uid != ADMIN: return
+        stop_all_ask(uid, mid); return
+    if data == "stopall:yes":
+        if uid != ADMIN: return
+        do_stop_all(uid, mid); return
+    if data.startswith("who:"):
+        if uid != ADMIN: return
+        arg = data.split(":", 1)[1]
+        cmd_who(uid, ([] if arg == "list" else [arg]), mid); return
 
     # ---- menu navigation ----
     if data == "stats:refresh": cmd_stats(uid, mid); return
